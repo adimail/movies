@@ -1,204 +1,157 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Canvas } from "@react-three/fiber";
-import { useMovieStore } from "../store";
+import { AnimatePresence } from "framer-motion";
+import { NoToneMapping } from "three";
+import { useShallow } from "zustand/shallow";
+import { clamp, flight, holdPosition } from "../flight";
+import { isSceneBlocked, useMovieStore } from "../store";
 import { useMoviesContext } from "../context";
+import { goToRandomMovie } from "../utils/filterUtils";
+import { prefetchPosters } from "../utils/textureUtils";
+import { pushForward } from "../hooks/useSceneInteractions";
+import { WHEEL_DISTANCE } from "../constants";
 import { CustomCursor } from "./CustomCursor";
-import { MoviesScene } from "./MoviesScene";
 import { GenreCompass } from "./GenreCompass";
-import { TastePanel } from "./TastePanel";
 import { HoverTooltip } from "./HoverTooltip";
 import { MobileControls } from "./MobileControls";
+import { MoviesScene } from "./MoviesScene";
 import { OnboardingOverlay } from "./OnboardingOverlay";
+import { TastePanel } from "./TastePanel";
 
-const DIRECTION_SCALE_X = 0.55;
-const DIRECTION_SCALE_Y = 0.35;
+/** The detail view has fully covered the scene by then. */
+const PAUSE_AFTER_MS = 900;
+/** Firefox reports wheel deltas in lines; roughly one line of text in pixels. */
+const LINE_HEIGHT = 18;
 
 export function Home3DView() {
-  const { filteredMovies } = useMoviesContext();
-  const {
-    setViewMode,
-    selectedMovieId,
-    isPanelExpanded,
-    isSettingsOpen,
-    isHelpOpen,
-    isBookmarkDrawerOpen,
-    isMobile,
-    hasSeenTutorial,
-    setHasSeenTutorial,
-    setJumpTargetMovieId,
-  } = useMovieStore();
+  const { spatialMovies, filteredMovies } = useMoviesContext();
+  const { selectedMovieId, isPanelExpanded, isMenuOpen, isMobile, hasSeenTutorial } = useMovieStore(
+    useShallow((s) => ({
+      selectedMovieId: s.selectedMovieId,
+      isPanelExpanded: s.isPanelExpanded,
+      isMenuOpen: s.isSettingsOpen || s.isHelpOpen || s.isBookmarkDrawerOpen,
+      isMobile: s.isMobile,
+      hasSeenTutorial: s.hasSeenTutorial,
+    }))
+  );
 
-  const [canvasReady, setCanvasReady] = useState(false);
-  const [fadeIn, setFadeIn] = useState(false);
-  const boostRef = useRef(false);
-  const boostRafRef = useRef<number>(0);
-
+  // Nothing behind an open movie is visible, so stop spending GPU time on it.
+  const [isPaused, setIsPaused] = useState(false);
   useEffect(() => {
-    setViewMode("3d");
-  }, [setViewMode]);
-
-  useEffect(() => {
-    const t1 = setTimeout(() => {
-      setCanvasReady(true);
-      const t2 = setTimeout(() => setFadeIn(true), 50);
-      return () => clearTimeout(t2);
-    }, 100);
-    return () => clearTimeout(t1);
-  }, []);
-
-  const handleRandomJump = () => {
-    if (filteredMovies.length > 0) {
-      const randomMovie = filteredMovies[Math.floor(Math.random() * filteredMovies.length)];
-      setJumpTargetMovieId(randomMovie.id, false);
+    if (!selectedMovieId) {
+      setIsPaused(false);
+      return;
     }
-  };
+    const timer = setTimeout(() => setIsPaused(true), PAUSE_AFTER_MS);
+    return () => clearTimeout(timer);
+  }, [selectedMovieId]);
 
-  const handleWheel = (e: React.WheelEvent) => {
+  useEffect(() => {
+    const timer = setTimeout(() => prefetchPosters(spatialMovies.map((m) => m.posterUrl)), 2500);
+    return () => clearTimeout(timer);
+  }, [spatialMovies]);
+
+  useFlightKeys();
+
+  const onWheel = (e: React.WheelEvent) => {
+    if (isSceneBlocked()) return;
     const state = useMovieStore.getState();
     if (state.jumpTargetMovieId) {
       state.setJumpTargetMovieId(null);
+      holdPosition();
     }
-    if (
-      state.selectedMovieId ||
-      state.isSettingsOpen ||
-      state.isHelpOpen ||
-      state.isBookmarkDrawerOpen
-    )
-      return;
-    if (!hasSeenTutorial) setHasSeenTutorial(true);
-
-    const invertMul = state.settings.invertScroll ? -1 : 1;
-    const thrust = e.deltaY * 0.05 * state.settings.flightSpeed * invertMul;
-
-    const rawX = state.cursorNDC.x;
-    const rawY = state.cursorNDC.y;
-    const mag = Math.sqrt(rawX * rawX + rawY * rawY) || 0;
-    const deadzone = 0.15;
-    const effectiveMag = Math.max(0, mag - deadzone) / (1 - deadzone);
-    const dirX = mag > 0 ? rawX / mag : 0;
-    const dirY = mag > 0 ? rawY / mag : 0;
-
-    const dz = -thrust;
-    const dx = dirX * effectiveMag * Math.abs(thrust) * DIRECTION_SCALE_X;
-    const dy = dirY * effectiveMag * Math.abs(thrust) * DIRECTION_SCALE_Y;
-
-    const nextZ = state.cameraTarget.z + dz;
-    const limitZ = state.endOfUniverseZ;
-    const maxBackZ = Math.min(15, state.voidLimitZ);
-
-    if (nextZ > maxBackZ) {
-      if (state.cameraTarget.z < maxBackZ) {
-        state.nudgeCameraTarget(dx, dy, maxBackZ - state.cameraTarget.z);
-      }
-      return;
-    }
-
-    if (limitZ !== null && nextZ < limitZ) {
-      state.nudgeCameraTarget(dx, dy, limitZ - state.cameraTarget.z);
-    } else {
-      state.nudgeCameraTarget(dx, dy, dz);
-    }
+    if (!state.hasSeenTutorial) state.setHasSeenTutorial(true);
+    const pixels = e.deltaMode === WheelEvent.DOM_DELTA_LINE ? e.deltaY * LINE_HEIGHT : e.deltaY;
+    pushForward(clamp(pixels, -400, 400) * WHEEL_DISTANCE);
   };
 
-  const startBoost = () => {
-    if (!hasSeenTutorial) setHasSeenTutorial(true);
-    const state = useMovieStore.getState();
-    if (state.jumpTargetMovieId) state.setJumpTargetMovieId(null);
-    if (state.selectedMovieId) state.setSelectedMovieId(null);
-
-    boostRef.current = true;
-    const loop = () => {
-      if (!boostRef.current) return;
-      const s = useMovieStore.getState();
-      if (s.isSettingsOpen || s.isHelpOpen || s.isBookmarkDrawerOpen) {
-        boostRafRef.current = requestAnimationFrame(loop);
-        return;
-      }
-      if (s.jumpTargetMovieId) s.setJumpTargetMovieId(null);
-
-      const baseSpeed = s.isMobile ? 0.35 : 0.15;
-      const thrust = baseSpeed * s.settings.flightSpeed;
-
-      const rawX = s.cursorNDC.x;
-      const rawY = s.cursorNDC.y;
-      const mag = Math.sqrt(rawX * rawX + rawY * rawY) || 0;
-
-      const dirX = mag > 0 ? rawX / mag : 0;
-      const dirY = mag > 0 ? rawY / mag : 0;
-
-      const dx = dirX * mag * Math.abs(thrust) * DIRECTION_SCALE_X;
-      const dy = dirY * mag * Math.abs(thrust) * DIRECTION_SCALE_Y;
-      const dz = -thrust;
-
-      const nextZ = s.cameraTarget.z + dz;
-      const limitZ = s.endOfUniverseZ;
-      const maxBackZ = Math.min(15, s.voidLimitZ);
-
-      if (nextZ > maxBackZ) {
-        if (s.cameraTarget.z < maxBackZ) {
-          s.nudgeCameraTarget(dx, dy, maxBackZ - s.cameraTarget.z);
-        }
-      } else if (limitZ !== null && nextZ < limitZ) {
-        s.nudgeCameraTarget(dx, dy, limitZ - s.cameraTarget.z);
-      } else {
-        s.nudgeCameraTarget(dx, dy, dz);
-      }
-      boostRafRef.current = requestAnimationFrame(loop);
-    };
-    boostRafRef.current = requestAnimationFrame(loop);
-  };
-
-  const stopBoost = () => {
-    boostRef.current = false;
-    cancelAnimationFrame(boostRafRef.current);
-  };
-
-  const showSystemCursor =
-    isMobile || !!(selectedMovieId || isSettingsOpen || isHelpOpen || isBookmarkDrawerOpen);
+  const showCustomCursor = !isMobile && !selectedMovieId && !isPanelExpanded && !isMenuOpen;
 
   return (
     <div
-      onWheel={handleWheel}
-      style={{
-        position: "absolute",
-        inset: 0,
-        cursor: showSystemCursor ? "default" : "none",
-        touchAction: "none",
-      }}
+      onWheel={onWheel}
+      className="view-enter"
+      style={{ position: "absolute", inset: 0, touchAction: "none" }}
     >
-      {!showSystemCursor && <CustomCursor />}
-      {!isMobile && <GenreCompass />}
-      <HoverTooltip movies={filteredMovies} />
-
       <div
         style={{
           position: "absolute",
           inset: 0,
-          opacity: fadeIn ? (isPanelExpanded ? 0.1 : 1) : 0,
-          transition: fadeIn ? "opacity 1s ease" : "opacity 1.2s cubic-bezier(0.16,1,0.3,1)",
-          pointerEvents: isPanelExpanded ? "none" : "auto",
+          cursor: showCustomCursor ? "none" : "default",
+          opacity: isPanelExpanded ? 0.12 : 1,
+          transition: "opacity 0.6s ease",
         }}
       >
-        {canvasReady && (
-          <Canvas
-            dpr={[1, 1.5]}
-            camera={{ position: [0, 0, 30], fov: 60 }}
-            gl={{ antialias: true, powerPreference: "high-performance" }}
-          >
-            <MoviesScene movies={filteredMovies} fadeIn={fadeIn} />
-          </Canvas>
-        )}
+        <Canvas
+          frameloop={isPaused ? "never" : "always"}
+          camera={{ position: [0, 0, 41], fov: 60, near: 0.5, far: 220 }}
+          gl={{
+            // Card edges are smoothed in their shader, so multisampling would only cost fill rate.
+            antialias: false,
+            alpha: false,
+            stencil: false,
+            powerPreference: "high-performance",
+            toneMapping: NoToneMapping,
+          }}
+        >
+          <MoviesScene movies={filteredMovies} />
+        </Canvas>
       </div>
+      <div className="vignette" />
 
-      {!isMobile && <TastePanel movies={filteredMovies} />}
-      {isMobile && (
-        <MobileControls
-          onBoostStart={startBoost}
-          onBoostEnd={stopBoost}
-          onRandomJump={handleRandomJump}
-        />
-      )}
-      {!hasSeenTutorial && <OnboardingOverlay isMobile={isMobile} />}
+      {showCustomCursor && <CustomCursor />}
+      {!isMobile && <GenreCompass />}
+      {!isMobile && <HoverTooltip movies={filteredMovies} />}
+      {!isMobile && filteredMovies.length > 0 && <TastePanel movies={filteredMovies} />}
+      {isMobile && <MobileControls onRandomJump={() => goToRandomMovie(filteredMovies)} />}
+      <AnimatePresence>
+        {!hasSeenTutorial && <OnboardingOverlay key="onboarding" isMobile={isMobile} />}
+      </AnimatePresence>
     </div>
   );
+}
+
+/** Arrow keys as a throttle and side thrusters, for flying without a wheel. */
+function useFlightKeys() {
+  useEffect(() => {
+    const held = new Set<string>();
+
+    const apply = () => {
+      const blocked = isSceneBlocked();
+      const axis = (positive: string, negative: string) =>
+        blocked ? 0 : Number(held.has(positive)) - Number(held.has(negative));
+      flight.throttle = axis("ArrowUp", "ArrowDown");
+      flight.strafe.x = axis("ArrowRight", "ArrowLeft");
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.key.startsWith("Arrow") || isSceneBlocked()) return;
+      if (document.activeElement?.matches("input, textarea")) return;
+      e.preventDefault();
+      const state = useMovieStore.getState();
+      if (state.jumpTargetMovieId) {
+        state.setJumpTargetMovieId(null);
+        holdPosition();
+      }
+      if (!state.hasSeenTutorial) state.setHasSeenTutorial(true);
+      held.add(e.key);
+      apply();
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (held.delete(e.key)) apply();
+    };
+    const releaseAll = () => {
+      held.clear();
+      apply();
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", releaseAll);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", releaseAll);
+      flight.throttle = flight.strafe.x = 0;
+    };
+  }, []);
 }

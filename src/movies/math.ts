@@ -31,35 +31,45 @@ export function generateSpatialData(movies: Movie[]): SpatialMovie[] {
   });
 }
 
+const genreIndex = new Map<string, number>(SCORE_KEYS.map((key, i) => [key, i]));
+
+/** Combined score of a movie across the given genres. */
+export function genreScore(movie: Movie, genres: string[]): number {
+  let sum = 0;
+  for (const genre of genres) {
+    const index = genreIndex.get(genre);
+    if (index !== undefined) sum += movie.scores[index];
+  }
+  return sum;
+}
+
+export function matchesGenres(movie: Movie, genres: string[], minimum = 6): boolean {
+  return genres.some((genre) => {
+    const index = genreIndex.get(genre);
+    return index !== undefined && movie.scores[index] >= minimum;
+  });
+}
+
 export function rankMoviesByDirection(
   movies: SpatialMovie[],
   cursorNDC: { x: number; y: number },
   selectedGenres: string[] = []
 ): SpatialMovie[] {
-  const dirX = cursorNDC.x;
-  const dirY = cursorNDC.y;
-  const mag = Math.sqrt(dirX * dirX + dirY * dirY) || 1;
-  const normDirX = dirX / mag;
-  const normDirY = dirY / mag;
+  const mag = Math.hypot(cursorNDC.x, cursorNDC.y) || 1;
+  const dirX = cursorNDC.x / mag;
+  const dirY = cursorNDC.y / mag;
 
   const scored = movies.map((m) => {
-    const mMag = Math.sqrt(m.x * m.x + m.y * m.y) || 0.001;
-    const dot = (m.x / mMag) * normDirX + (m.y / mMag) * normDirY;
-
+    const mMag = Math.hypot(m.x, m.y) || 0.001;
+    const dot = (m.x / mMag) * dirX + (m.y / mMag) * dirY;
     const coneWeight = dot > 0.2 ? 1 : Math.max(0, dot + 1);
+    const relevance =
+      selectedGenres.length > 0 ? 1 + genreScore(m, selectedGenres) / selectedGenres.length : 1;
 
-    let relevance = 1;
-    if (selectedGenres.length > 0) {
-      const sum = selectedGenres.reduce((acc, key) => {
-        const idx = SCORE_KEYS.indexOf(key as any);
-        return acc + (idx !== -1 ? m.scores[idx] : 0);
-      }, 0);
-      relevance = 1 + (sum / selectedGenres.length);
-    }
-
-    const score = (coneWeight * (1 + mMag * 0.05) + seededRandom(m.x * m.y) * 0.5) * relevance;
-
-    return { movie: m, score };
+    return {
+      movie: m,
+      score: (coneWeight * (1 + mMag * 0.05) + seededRandom(m.x * m.y) * 0.5) * relevance,
+    };
   });
 
   scored.sort((a, b) => b.score - a.score);
@@ -71,9 +81,9 @@ export function getTasteVectorFromCursor(
   movies: SpatialMovie[],
   count: number = 7
 ): MovieScores {
-  if (movies.length === 0 || (cursorNDC.x === 0 && cursorNDC.y === 0)) {
-    return new Array(SCORE_KEYS.length).fill(0);
-  }
+  if (movies.length === 0) return new Array(SCORE_KEYS.length).fill(0);
+  // Flying straight ahead leans towards nothing in particular, so everything nearby counts.
+  if (Math.hypot(cursorNDC.x, cursorNDC.y) < 0.02) count = movies.length;
 
   const dirX = cursorNDC.x;
   const dirY = cursorNDC.y;

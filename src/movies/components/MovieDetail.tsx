@@ -1,453 +1,532 @@
-import { useEffect, useRef, useState } from "react";
-import { SpatialMovie, SCORE_KEYS } from "../types";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { usePresence } from "framer-motion";
+import { Bookmark, Check, ChevronLeft, ChevronRight, Share2, Star, X } from "lucide-react";
+import { useShallow } from "zustand/shallow";
 import { useMovieStore } from "../store";
-import { X, Star, Bookmark, Share2, Check } from "lucide-react";
-import { motion, useMotionValue, animate as framerAnimate } from "framer-motion";
+import { SCORE_KEYS, type SpatialMovie } from "../types";
+import { genreLabel } from "../utils/filterUtils";
+import { posterUrl, TEXTURE_WIDTH } from "../utils/posters";
+import { originRect, setOriginLifted, type ScreenRect } from "../utils/transitionOrigin";
+import { Poster } from "./Poster";
 
 interface MovieDetailProps {
   movie: SpatialMovie;
   allMovies: SpatialMovie[];
+  /** The list the arrow keys step through. */
+  siblings: SpatialMovie[];
 }
 
-const springTransition = { type: "spring", bounce: 0.15, duration: 0.5 } as const;
+const EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
+const OPEN_MS = 520;
+const CLOSE_MS = 380;
+const DISMISS_DISTANCE = 130;
+const DISMISS_VELOCITY = 0.55;
 
-export function MovieDetail({ movie, allMovies }: MovieDetailProps) {
-  const { setSelectedMovieId, isMobile, toggleBookmark, bookmarkedMovieIds } = useMovieStore();
-  const [visible, setVisible] = useState(false);
-  const [imageExpanded, setImageExpanded] = useState(false);
+/**
+ * Keyframe that makes an element laid out at `to` look exactly like it sits at `from`.
+ * It scales uniformly and clips the difference, so artwork never looks squashed on the way.
+ */
+function poseAt(from: ScreenRect, to: ScreenRect, radius: number): Keyframe {
+  const scale = Math.max(from.width / to.width, from.height / to.height);
+  const clipX = Math.max(0, (to.width - from.width / scale) / 2);
+  const clipY = Math.max(0, (to.height - from.height / scale) / 2);
+  return {
+    transform: `translate(${from.left - clipX * scale - to.left}px, ${from.top - clipY * scale - to.top}px) scale(${scale})`,
+    clipPath: `inset(${clipY}px ${clipX}px round ${radius / scale}px)`,
+  };
+}
+
+const atRest = (radius: number): Keyframe => ({
+  transform: "translate(0px, 0px) scale(1)",
+  clipPath: `inset(0px 0px round ${radius}px)`,
+});
+
+const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+export function MovieDetail({ movie, allMovies, siblings }: MovieDetailProps) {
+  const [isPresent, safeToRemove] = usePresence();
+  const { setSelectedMovieId, toggleBookmark, isMobile, isBookmarked, reduceMotion } = useMovieStore(
+    useShallow((s) => ({
+      setSelectedMovieId: s.setSelectedMovieId,
+      toggleBookmark: s.toggleBookmark,
+      isMobile: s.isMobile,
+      isBookmarked: s.bookmarkedMovieIds.includes(movie.id),
+      reduceMotion: s.settings.reduceMotion,
+    }))
+  );
   const [copied, setCopied] = useState(false);
+  const [isZoomed, setIsZoomed] = useState(false);
+
+  const backdropRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const posterRef = useRef<HTMLButtonElement>(null);
+  const flyerRef = useRef<HTMLImageElement>(null);
 
-  const y = useMotionValue(30);
-  const scale = useMotionValue(0.95);
-  const touchStartY = useRef<number | null>(null);
+  const close = useCallback(() => setSelectedMovieId(null), [setSelectedMovieId]);
 
-  const isBookmarked = bookmarkedMovieIds.includes(movie.id);
+  // Opening: the poster lifts off the card, grid cell or shelf it was on and lands in the panel.
+  useLayoutEffect(() => {
+    const panel = panelRef.current!;
+    const poster = posterRef.current!;
+    const flyer = flyerRef.current!;
+    const origin = reduceMotion ? null : originRect(movie.id);
+    const animations = [
+      backdropRef.current!.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 320, easing: "ease-out" }),
+      panel.animate(
+        origin
+          ? [{ opacity: 0 }, { opacity: 1 }]
+          : [{ opacity: 0, transform: "translateY(28px) scale(0.97)" }, { opacity: 1, transform: "none" }],
+        { duration: origin ? 380 : 420, easing: EASE }
+      ),
+    ];
+    if (!origin) return () => animations.forEach((animation) => animation.cancel());
 
-  useEffect(() => {
-    const t = requestAnimationFrame(() => setVisible(true));
-    return () => cancelAnimationFrame(t);
-  }, []);
-
-  useEffect(() => {
-    if (visible) {
-      framerAnimate(y, 0, springTransition);
-      framerAnimate(scale, 1, springTransition);
-    } else if (y.get() < 150) {
-      framerAnimate(y, 30, springTransition);
-      framerAnimate(scale, 0.95, springTransition);
-    }
-  }, [visible, y, scale]);
-
-  const handleClose = (swipedDown = false) => {
-    setVisible(false);
-    if (swipedDown) {
-      const screenHeight = typeof window !== "undefined" ? window.innerHeight : 800;
-      framerAnimate(y, screenHeight, { duration: 0.3, ease: "easeIn" });
-    }
-    setTimeout(() => setSelectedMovieId(null), 320);
-  };
-
-  const handleTouchStart = (e: React.TouchEvent) => {
-    if (!isMobile) return;
-    if (panelRef.current && panelRef.current.scrollTop <= 0) {
-      touchStartY.current = e.touches[0].clientY;
-    }
-  };
-
-  const handleTouchMove = (e: React.TouchEvent) => {
-    if (!isMobile || touchStartY.current === null) return;
-    const currentY = e.touches[0].clientY;
-    const deltaY = currentY - touchStartY.current;
-    if (deltaY > 0) {
-      y.set(deltaY * 0.85);
-    } else {
-      y.set(0);
-    }
-  };
-
-  const handleTouchEnd = () => {
-    if (!isMobile || touchStartY.current === null) return;
-    touchStartY.current = null;
-    if (y.get() > 150) {
-      handleClose(true);
-    } else {
-      framerAnimate(y, 0, springTransition);
-    }
-  };
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") handleClose();
+    let cancelled = false;
+    const land = () => {
+      poster.style.visibility = "";
+      flyer.style.visibility = "hidden";
+      setOriginLifted(movie.id, false);
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    poster.style.visibility = "hidden";
+
+    // The image is almost always cached by now; if it is not, do not hold the transition up for it.
+    Promise.race([flyer.decode().catch(() => {}), wait(140)]).then(() => {
+      if (cancelled) return;
+      if (!flyer.complete || flyer.naturalWidth === 0) return land();
+      const target = poster.getBoundingClientRect();
+      const radius = isMobile ? 0 : 14;
+      Object.assign(flyer.style, {
+        left: `${target.left}px`,
+        top: `${target.top}px`,
+        width: `${target.width}px`,
+        height: `${target.height}px`,
+        visibility: "visible",
+      });
+      setOriginLifted(movie.id, true);
+      const flight = flyer.animate([poseAt(origin, target, 8), atRest(radius)], {
+        duration: OPEN_MS,
+        easing: EASE,
+        fill: "both",
+      });
+      animations.push(flight);
+      flight.onfinish = land;
+    });
+
+    return () => {
+      cancelled = true;
+      animations.forEach((animation) => animation.cancel());
+      land();
+    };
+    // Runs once per opening; stepping to another movie while open must not replay it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleBackdropClick = (e: React.MouseEvent) => {
-    if (panelRef.current && !panelRef.current.contains(e.target as Node)) {
-      handleClose();
-    }
-  };
+  // Closing: the same trip in reverse, back to wherever the poster lives now.
+  useLayoutEffect(() => {
+    if (isPresent) return;
+    const panel = panelRef.current!;
+    const poster = posterRef.current!;
+    const flyer = flyerRef.current!;
+    const from = poster.getBoundingClientRect();
+    const target = reduceMotion ? null : originRect(movie.id);
+    const canFly =
+      target !== null && flyer.complete && flyer.naturalWidth > 0 && from.bottom > 40;
 
-  const handleImageToggle = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    setImageExpanded((prev) => {
-      if (!prev && panelRef.current) {
-        panelRef.current.scrollTo({ top: 0, behavior: "smooth" });
-      }
-      return !prev;
+    backdropRef.current!.animate([{ opacity: 1 }, { opacity: 0 }], {
+      duration: canFly ? CLOSE_MS : 260,
+      easing: "ease-in-out",
+      fill: "forwards",
     });
-  };
+    const offset = new DOMMatrix(getComputedStyle(panel).transform).m42;
+    const fade = panel.animate(
+      canFly
+        ? [{ opacity: 1 }, { opacity: 0 }]
+        : [
+            { opacity: 1, transform: `translateY(${offset}px)` },
+            { opacity: 0, transform: `translateY(${offset + 40}px) scale(0.98)` },
+          ],
+      { duration: canFly ? 180 : 240, easing: "ease-out", fill: "forwards" }
+    );
 
-  const handleShare = async (e: React.MouseEvent) => {
-    e.stopPropagation();
-    const duplicates = allMovies.filter((m) => m.title === movie.title);
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      setOriginLifted(movie.id, false);
+      // Give the scene a frame to draw the poster back before its double disappears.
+      requestAnimationFrame(() => requestAnimationFrame(() => safeToRemove()));
+    };
+    if (!canFly) {
+      fade.onfinish = finish;
+      return finish;
+    }
+
+    poster.style.visibility = "hidden";
+    Object.assign(flyer.style, {
+      left: `${from.left}px`,
+      top: `${from.top}px`,
+      width: `${from.width}px`,
+      height: `${from.height}px`,
+      visibility: "visible",
+    });
+    setOriginLifted(movie.id, true);
+    flyer.animate([atRest(isMobile ? 0 : 14), poseAt(target, from, 8)], {
+      duration: CLOSE_MS,
+      easing: "cubic-bezier(0.5, 0, 0.1, 1)",
+      fill: "both",
+    }).onfinish = finish;
+    return finish;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isPresent]);
+
+  const position = siblings.findIndex((sibling) => sibling.id === movie.id);
+  const canStep = position !== -1 && siblings.length > 1;
+  const step = useCallback(
+    (by: number) => {
+      if (!canStep) return;
+      setIsZoomed(false);
+      setSelectedMovieId(siblings[(position + by + siblings.length) % siblings.length].id);
+    },
+    [canStep, position, siblings, setSelectedMovieId]
+  );
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "ArrowRight") step(1);
+      if (e.key === "ArrowLeft") step(-1);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [step]);
+
+  // Neighbours are fetched ahead so stepping through the list never waits for artwork.
+  useEffect(() => {
+    if (!canStep) return;
+    for (const by of [1, -1]) {
+      const image = new Image();
+      image.crossOrigin = "anonymous";
+      image.src = posterUrl(
+        siblings[(position + by + siblings.length) % siblings.length].posterUrl,
+        TEXTURE_WIDTH
+      );
+    }
+  }, [canStep, position, siblings]);
+
+  useEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    panelRef.current?.focus({ preventScroll: true });
+    return () => previous?.focus?.({ preventScroll: true });
+  }, []);
+
+  useSwipeToDismiss(panelRef, backdropRef, isMobile, close);
+
+  const share = async () => {
     const url = new URL(window.location.href);
     url.searchParams.set("movie", movie.title);
-    if (duplicates.length > 1) {
+    if (allMovies.filter((other) => other.title === movie.title).length > 1) {
       url.searchParams.set("id", movie.id);
     }
-
-    if (navigator.share) {
-      try {
+    try {
+      if (navigator.share) {
         await navigator.share({
           title: movie.title,
           text: `Check out this movie: ${movie.title}`,
           url: url.toString(),
         });
-      } catch (err) {}
-    } else {
-      navigator.clipboard.writeText(url.toString());
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      } else {
+        await navigator.clipboard.writeText(url.toString());
+        setCopied(true);
+        setTimeout(() => setCopied(false), 2000);
+      }
+    } catch {
+      // The share sheet was dismissed, or clipboard access was refused.
     }
   };
 
-  const isExpanded = isMobile || imageExpanded;
-  const desktopPadding = { pt: "2.5rem", pr: "2rem", pb: "2rem", pl: "2.5rem" };
-  const mobilePadding = { pt: "1.5rem", pr: "1.25rem", pb: "5rem", pl: "1.25rem" };
+  const small = posterUrl(movie.posterUrl, TEXTURE_WIDTH);
 
   return (
     <div
-      onClick={handleBackdropClick}
-      style={{
-        position: "fixed",
-        inset: 0,
-        zIndex: 100,
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        padding: isMobile ? "0" : "2rem",
-        background: "rgba(0,0,0,0.92)",
-        backdropFilter: "blur(20px)",
-        WebkitBackdropFilter: "blur(20px)",
-        opacity: visible ? 1 : 0,
-        transition: "opacity 0.32s ease",
-        cursor: "auto",
+      className="detail"
+      role="dialog"
+      aria-modal="true"
+      aria-label={movie.title}
+      onClick={(e) => {
+        if (!panelRef.current?.contains(e.target as Node)) close();
       }}
     >
-      <motion.div
-        layout
-        transition={springTransition}
-        ref={panelRef}
-        onTouchStart={handleTouchStart}
-        onTouchMove={handleTouchMove}
-        onTouchEnd={handleTouchEnd}
-        style={{
-          position: "relative",
-          display: "flex",
-          flexDirection: isExpanded ? "column" : "row",
-          height: isMobile ? "100dvh" : "min(640px, 90vh)",
-          width: "100%",
-          maxWidth: "960px",
-          overflowY: "auto",
-          overflowX: "hidden",
-          overscrollBehaviorY: "none",
-          borderRadius: isMobile ? "0" : "12px",
-          background: "#0a0a0a",
-          border: isMobile ? "none" : "1px solid rgba(255,255,255,0.1)",
-          boxShadow: "0 40px 80px rgba(0,0,0,0.9)",
-          y,
-          scale,
-        }}
-      >
-        <motion.div
-          layout
-          transition={springTransition}
-          onClick={handleImageToggle}
-          style={{
-            position: isExpanded ? "relative" : "sticky",
-            top: 0,
-            alignSelf: "flex-start",
-            width: isExpanded ? "100%" : "42%",
-            height: imageExpanded ? "auto" : isMobile ? "50vh" : "min(640px, 90vh)",
-            aspectRatio: imageExpanded ? "2/3" : "auto",
-            flexShrink: 0,
-            overflow: "hidden",
-            cursor: isMobile ? "default" : imageExpanded ? "zoom-out" : "zoom-in",
-          }}
-        >
-          <img
-            src={movie.posterUrl}
-            alt={movie.title}
-            style={{ objectFit: "cover", objectPosition: "center 20%", width: "100%", height: "100%" }}
-          />
+      <div ref={backdropRef} className="detail-backdrop">
+        <img key={movie.id} src={posterUrl(movie.posterUrl, 185)} crossOrigin="anonymous" alt="" />
+      </div>
 
-          <div
-            style={{
-              position: "absolute",
-              top: 0,
-              left: 0,
-              right: 0,
-              height: "80px",
-              background: "linear-gradient(to bottom, rgba(0,0,0,0.5), transparent)",
-              pointerEvents: "none",
-            }}
-          />
-
-          <div
-            style={{
-              position: "absolute",
-              top: "1.25rem",
-              right: "1.25rem",
-              display: "flex",
-              gap: "0.5rem",
-              zIndex: 50,
+      {canStep && (
+        <>
+          <button
+            type="button"
+            className="icon-btn detail-nav"
+            style={{ left: "1.5rem" }}
+            aria-label="Previous movie"
+            onClick={(e) => {
+              e.stopPropagation();
+              step(-1);
             }}
           >
-            <button
-              onClick={handleShare}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                width: isMobile ? "3.2rem" : "2.5rem",
-                height: isMobile ? "3.2rem" : "2.5rem",
-                borderRadius: "50%",
-                background: "rgba(0,0,0,0.5)",
-                border: "1px solid rgba(255,255,255,0.25)",
-                backdropFilter: "blur(12px)",
-                cursor: "pointer",
-                color: copied ? "#10b981" : "#fff",
-                transition: "all 0.2s",
-              }}
-            >
-              {copied ? <Check size={isMobile ? 22 : 16} /> : <Share2 size={isMobile ? 22 : 16} />}
-            </button>
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                toggleBookmark(movie.id);
-              }}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                width: isMobile ? "3.2rem" : "2.5rem",
-                height: isMobile ? "3.2rem" : "2.5rem",
-                borderRadius: "50%",
-                background: isBookmarked ? "rgba(215,160,80,0.2)" : "rgba(0,0,0,0.5)",
-                border: isBookmarked ? "1px solid #d7a050" : "1px solid rgba(255,255,255,0.25)",
-                backdropFilter: "blur(12px)",
-                cursor: "pointer",
-                color: isBookmarked ? "#d7a050" : "#fff",
-                transition: "all 0.2s",
-              }}
-            >
-              <Bookmark size={isMobile ? 22 : 16} fill={isBookmarked ? "#d7a050" : "none"} />
-            </button>
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                handleClose();
-              }}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                width: isMobile ? "3.2rem" : "2.5rem",
-                height: isMobile ? "3.2rem" : "2.5rem",
-                borderRadius: "50%",
-                background: "rgba(0,0,0,0.5)",
-                border: "1px solid rgba(255,255,255,0.25)",
-                backdropFilter: "blur(12px)",
-                cursor: "pointer",
-                color: "#fff",
-              }}
-            >
-              <X size={isMobile ? 24 : 18} />
-            </button>
-          </div>
+            <ChevronLeft size={20} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn detail-nav"
+            style={{ right: "1.5rem" }}
+            aria-label="Next movie"
+            onClick={(e) => {
+              e.stopPropagation();
+              step(1);
+            }}
+          >
+            <ChevronRight size={20} />
+          </button>
+        </>
+      )}
 
-          {isExpanded && (
+      <div ref={panelRef} className="detail-panel scroll-thin" tabIndex={-1}>
+        <button
+          ref={posterRef}
+          type="button"
+          className="detail-poster"
+          aria-label="Enlarge poster"
+          onClick={() => setIsZoomed(true)}
+        >
+          <Poster
+            key={movie.id}
+            movie={movie}
+            sizes="(max-width: 767px) 100vw, 27rem"
+            alt={`${movie.title} poster`}
+            progressive
+          />
+        </button>
+
+        <div className="detail-actions">
+          <button type="button" className="icon-btn" aria-label="Share" onClick={share}>
+            <span key={String(copied)} className="icon-swap">
+              {copied ? <Check size={17} color="#34d399" /> : <Share2 size={17} />}
+            </span>
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Bookmark"
+            aria-pressed={isBookmarked}
+            onClick={() => toggleBookmark(movie.id)}
+          >
+            <span key={String(isBookmarked)} className="icon-swap">
+              <Bookmark size={17} fill={isBookmarked ? "currentColor" : "none"} />
+            </span>
+          </button>
+          <button type="button" className="icon-btn" aria-label="Close" onClick={close}>
+            <X size={19} />
+          </button>
+        </div>
+
+        <div key={movie.id} className="detail-info scroll-thin">
+          {movie.favorite && (
             <div
               style={{
-                position: "absolute",
-                inset: 0,
-                background: "linear-gradient(to bottom, transparent 70%, #0a0a0a 100%)",
-                pointerEvents: "none",
+                display: "flex",
+                alignItems: "center",
+                gap: "0.4rem",
+                marginBottom: "0.7rem",
+                color: "var(--gold)",
+                fontSize: "0.8125rem",
               }}
-            />
+            >
+              <Star size={13} fill="currentColor" />
+              Favorite
+            </div>
           )}
-        </motion.div>
-
-        <motion.div
-          layout
-          transition={springTransition}
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            flex: 1,
-            color: "#e8e4dc",
-            zIndex: 10,
-          }}
-        >
-          <div
-            style={{
-              background: "#0a0a0a",
-              paddingTop: isExpanded ? mobilePadding.pt : desktopPadding.pt,
-              paddingRight: isExpanded ? mobilePadding.pr : desktopPadding.pr,
-              paddingBottom: "1rem",
-              paddingLeft: isExpanded ? mobilePadding.pl : desktopPadding.pl,
-            }}
-          >
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: "0.75rem",
-                marginBottom: "0.75rem",
-              }}
-            >
-              {movie.favorite && (
-                <div style={{ display: "flex", alignItems: "center", gap: "0.4rem" }}>
-                  <Star size={12} fill="#d7a050" color="#d7a050" />
-                  <span
-                    style={{
-                      fontFamily: "monospace",
-                      fontSize: isMobile ? "0.75rem" : "0.65rem",
-                      letterSpacing: "0.15em",
-                      color: "#d7a050",
-                      textTransform: "uppercase",
-                    }}
-                  >
-                    FAVORITE
-                  </span>
+          <h1 className="detail-title" style={{ "--i": 1 } as CSSProperties}>
+            {movie.title}
+          </h1>
+          <p className="detail-quote" style={{ "--i": 2 } as CSSProperties}>
+            “{movie.description}”
+          </p>
+          <div className="score-grid" style={{ "--i": 3 } as CSSProperties}>
+            {SCORE_KEYS.map((key, i) => {
+              const value = movie.scores[i];
+              return (
+                <div
+                  key={key}
+                  className="score"
+                  data-high={value >= 7 || undefined}
+                  style={{ "--v": value / 10, "--i": i } as CSSProperties}
+                >
+                  <span>{genreLabel(key)}</span>
+                  <span>{value}</span>
+                  <div className="score-track">
+                    <div className="score-fill" />
+                  </div>
                 </div>
-              )}
-            </div>
-            <h1
-              style={{
-                fontFamily: "Georgia, 'Times New Roman', serif",
-                fontSize: isMobile ? "2.1rem" : "clamp(1.6rem, 3vw, 2.4rem)",
-                fontWeight: 700,
-                lineHeight: 1.15,
-                margin: 0,
-                color: "#f0ece4",
-              }}
-            >
-              {movie.title}
-            </h1>
+              );
+            })}
           </div>
+        </div>
+      </div>
 
-          <div
-            style={{
-              paddingRight: isExpanded ? mobilePadding.pr : desktopPadding.pr,
-              paddingBottom: isExpanded ? mobilePadding.pb : desktopPadding.pb,
-              paddingLeft: isExpanded ? mobilePadding.pl : desktopPadding.pl,
-            }}
-          >
-            <p
-              style={{
-                fontFamily: "Georgia, serif",
-                fontSize: isMobile ? "1rem" : "0.85rem",
-                lineHeight: 1.7,
-                fontStyle: "italic",
-                color: "rgba(255,255,255,0.6)",
-                marginTop: "1.25rem",
-                marginBottom: "1.75rem",
-                paddingBottom: "1.75rem",
-                borderBottom: "1px solid rgba(255,255,255,0.08)",
-              }}
-            >
-              &ldquo;{movie.description}&rdquo;
-            </p>
+      <img
+        ref={flyerRef}
+        className="flyer"
+        src={small}
+        crossOrigin="anonymous"
+        alt=""
+        style={{ visibility: "hidden" }}
+      />
 
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr",
-                gap: isMobile ? "1.25rem" : "0.75rem 2.5rem",
-              }}
-            >
-              {SCORE_KEYS.map((key, i) => (
-                <ScoreRow key={key} label={key} value={movie.scores[i]} isMobile={isMobile} />
-              ))}
-            </div>
-          </div>
-        </motion.div>
-      </motion.div>
+      {isZoomed && (
+        <PosterZoom movie={movie} fromRef={posterRef} onClosed={() => setIsZoomed(false)} />
+      )}
     </div>
   );
 }
 
-function ScoreRow({ label, value, isMobile }: { label: string; value: number; isMobile: boolean }) {
-  const display = label.replace(/([A-Z])/g, " $1").trim();
-  const pct = `${(value / 10) * 100}%`;
-  const isHigh = value >= 7;
+/** Full-height poster that grows out of the panel and folds back into it. */
+function PosterZoom({
+  movie,
+  fromRef,
+  onClosed,
+}: {
+  movie: SpatialMovie;
+  fromRef: React.RefObject<HTMLButtonElement | null>;
+  onClosed: () => void;
+}) {
+  const shadeRef = useRef<HTMLDivElement>(null);
+  const frameRef = useRef<HTMLDivElement>(null);
+  const closing = useRef(false);
+
+  useLayoutEffect(() => {
+    const frame = frameRef.current!;
+    const source = fromRef.current!.getBoundingClientRect();
+    const options = { duration: 420, easing: EASE };
+    const animations = [
+      shadeRef.current!.animate([{ opacity: 0 }, { opacity: 1 }], options),
+      frame.animate([poseAt(source, frame.getBoundingClientRect(), 0), atRest(10)], options),
+    ];
+    return () => animations.forEach((animation) => animation.cancel());
+  }, [fromRef]);
+
+  const close = useCallback(() => {
+    if (closing.current) return;
+    closing.current = true;
+    const frame = frameRef.current!;
+    const source = fromRef.current!.getBoundingClientRect();
+    const options = { duration: 320, easing: "cubic-bezier(0.5, 0, 0.1, 1)", fill: "forwards" as const };
+    shadeRef.current!.animate([{ opacity: 1 }, { opacity: 0 }], options);
+    frame.animate([atRest(10), poseAt(source, frame.getBoundingClientRect(), 0)], options).onfinish =
+      onClosed;
+  }, [fromRef, onClosed]);
+
+  useEffect(() => {
+    // Captured, so Escape folds the poster first and leaves the movie open.
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.stopImmediatePropagation();
+      close();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [close]);
 
   return (
-    <div
-      style={{
-        display: "flex",
-        alignItems: "center",
-        gap: "0.85rem",
-        fontSize: isMobile ? "0.8rem" : "0.7rem",
+    <button
+      type="button"
+      className="zoom"
+      aria-label="Shrink poster"
+      onClick={(e) => {
+        e.stopPropagation();
+        close();
       }}
     >
-      <span
-        style={{
-          width: isMobile ? "7.5rem" : "6rem",
-          flexShrink: 0,
-          textTransform: "capitalize",
-          color: "rgba(255,255,255,0.45)",
-          letterSpacing: "0.02em",
-        }}
-      >
-        {display}
-      </span>
+      <div ref={shadeRef} className="zoom-shade" />
       <div
+        ref={frameRef}
         style={{
-          flex: 1,
-          height: isMobile ? "4px" : "2px",
-          background: "rgba(255,255,255,0.1)",
-          borderRadius: "4px",
-          overflow: "hidden",
+          position: "absolute",
+          top: "50%",
+          left: "50%",
+          width: "min(92vw, 62dvh)",
+          aspectRatio: "2 / 3",
+          translate: "-50% -50%",
+          transformOrigin: "0 0",
+          containerType: "inline-size",
         }}
       >
-        <motion.div
-          initial={{ width: 0 }}
-          animate={{ width: pct }}
-          transition={{ ...springTransition, delay: 0.2 }}
-          style={{
-            height: "100%",
-            background: isHigh ? "rgba(215,160,80,0.9)" : "rgba(255,255,255,0.4)",
-            borderRadius: "4px",
-          }}
-        />
+        <Poster movie={movie} sizes="min(92vw, 62dvh)" alt={`${movie.title} poster`} progressive />
       </div>
-      <span
-        style={{
-          fontFamily: "monospace",
-          width: "1.5rem",
-          textAlign: "right",
-          color: isHigh ? "#d7a050" : "rgba(255,255,255,0.5)",
-          fontWeight: isHigh ? "bold" : "normal",
-        }}
-      >
-        {value}
-      </span>
-    </div>
+    </button>
   );
+}
+
+/** Lets the sheet follow a downward drag on phones and throws it away past a threshold. */
+function useSwipeToDismiss(
+  panelRef: React.RefObject<HTMLDivElement | null>,
+  backdropRef: React.RefObject<HTMLDivElement | null>,
+  enabled: boolean,
+  onDismiss: () => void
+) {
+  useEffect(() => {
+    const panel = panelRef.current;
+    if (!enabled || !panel) return;
+    let startY = 0;
+    let lastY = 0;
+    let lastTime = 0;
+    let velocity = 0;
+    let offset = 0;
+    let tracking = false;
+
+    const onStart = (e: TouchEvent) => {
+      tracking = panel.scrollTop <= 0 && e.touches.length === 1;
+      startY = lastY = e.touches[0].clientY;
+      lastTime = e.timeStamp;
+      velocity = offset = 0;
+    };
+    const onMove = (e: TouchEvent) => {
+      if (!tracking) return;
+      const y = e.touches[0].clientY;
+      if (offset === 0 && y < startY) {
+        tracking = false;
+        return;
+      }
+      velocity = (y - lastY) / Math.max(1, e.timeStamp - lastTime);
+      lastY = y;
+      lastTime = e.timeStamp;
+      offset = Math.max(0, y - startY);
+      if (offset > 0 && e.cancelable) e.preventDefault();
+      panel.style.transform = `translateY(${offset}px) scale(${1 - Math.min(0.08, offset / 4000)})`;
+      panel.style.borderRadius = `${Math.min(24, offset / 5)}px`;
+      backdropRef.current!.style.opacity = String(1 - Math.min(0.6, offset / 700));
+    };
+    const onEnd = () => {
+      if (!tracking || offset === 0) return;
+      tracking = false;
+      if (offset > DISMISS_DISTANCE || velocity > DISMISS_VELOCITY) {
+        onDismiss();
+        return;
+      }
+      panel.animate([{ transform: panel.style.transform }, { transform: "none" }], {
+        duration: 380,
+        easing: EASE,
+      });
+      panel.style.transform = panel.style.borderRadius = "";
+      backdropRef.current!.style.opacity = "";
+    };
+
+    panel.addEventListener("touchstart", onStart, { passive: true });
+    panel.addEventListener("touchmove", onMove, { passive: false });
+    panel.addEventListener("touchend", onEnd);
+    panel.addEventListener("touchcancel", onEnd);
+    return () => {
+      panel.removeEventListener("touchstart", onStart);
+      panel.removeEventListener("touchmove", onMove);
+      panel.removeEventListener("touchend", onEnd);
+      panel.removeEventListener("touchcancel", onEnd);
+    };
+  }, [enabled, panelRef, backdropRef, onDismiss]);
 }

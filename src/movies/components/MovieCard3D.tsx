@@ -1,6 +1,7 @@
 import { useRef, useState, useEffect } from "react";
 import { useFrame } from "@react-three/fiber";
 import * as THREE from "three";
+import { damp } from "../flight";
 import { SpatialMovie } from "../types";
 import { useMovieStore } from "../store";
 import { loadTexture } from "../utils/textureUtils";
@@ -37,10 +38,10 @@ export function MovieCard3D({ movie, worldX, worldY, worldZ }: MovieCard3DProps)
     };
   }, [movie.posterUrl, movie.title]);
 
-  useFrame((state) => {
+  useFrame((state, delta) => {
     if (!meshRef.current) return;
     const targetScale = hovered ? 1.05 : 1;
-    meshRef.current.scale.lerp(new THREE.Vector3(targetScale, targetScale, targetScale), 0.1);
+    meshRef.current.scale.setScalar(damp(meshRef.current.scale.x, targetScale, 6, delta));
     meshRef.current.lookAt(state.camera.position);
   });
 

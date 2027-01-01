@@ -1,51 +1,72 @@
 import { useEffect, useRef } from "react";
+import { damp, flight } from "../flight";
+import { useMovieStore } from "../store";
 
+/** A dot that is exactly where the pointer is, and a ring that trails it and grows over cards. */
 export function CustomCursor() {
-  const cursorRef = useRef<HTMLDivElement>(null);
-  const pos = useRef({ x: -100, y: -100 });
-  const target = useRef({ x: -100, y: -100 });
-  const rafRef = useRef<number>(0);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const ringRef = useRef<HTMLDivElement>(null);
+  const dotRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const onMouseMove = (e: MouseEvent) => {
-      target.current = { x: e.clientX, y: e.clientY };
+    const root = rootRef.current!;
+    const ring = { x: flight.pointer.x, y: flight.pointer.y };
+    let frame = 0;
+    let last = 0;
+
+    const animate = (now: number) => {
+      const dt = Math.min((now - last) / 1000, 0.05);
+      last = now;
+      const { x, y } = flight.pointer;
+      ring.x = damp(ring.x, x, 22, dt);
+      ring.y = damp(ring.y, y, 22, dt);
+      dotRef.current!.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+      ringRef.current!.style.transform = `translate3d(${ring.x}px, ${ring.y}px, 0)`;
+      // Sleeps once the ring has caught up instead of spinning forever.
+      frame = Math.hypot(ring.x - x, ring.y - y) > 0.1 ? requestAnimationFrame(animate) : 0;
     };
-    window.addEventListener("mousemove", onMouseMove);
-    return () => window.removeEventListener("mousemove", onMouseMove);
-  }, []);
-
-  useEffect(() => {
-    const animate = () => {
-      pos.current.x += (target.current.x - pos.current.x) * 0.15;
-      pos.current.y += (target.current.y - pos.current.y) * 0.15;
-
-      if (cursorRef.current) {
-        cursorRef.current.style.transform = `translate(${pos.current.x - 16}px, ${pos.current.y - 16}px)`;
-      }
-
-      rafRef.current = requestAnimationFrame(animate);
+    const wake = () => {
+      if (frame) return;
+      last = performance.now();
+      frame = requestAnimationFrame(animate);
     };
-    rafRef.current = requestAnimationFrame(animate);
-    return () => cancelAnimationFrame(rafRef.current);
+
+    const onMove = (e: PointerEvent) => {
+      if (e.pointerType === "touch") return;
+      // Buttons and panels keep the system cursor, so step aside there.
+      root.style.opacity = (e.target as Element).tagName === "CANVAS" ? "1" : "0";
+      wake();
+    };
+    const onLeave = () => (root.style.opacity = "0");
+    const onDown = () => root.setAttribute("data-pressed", "");
+    const onUp = () => root.removeAttribute("data-pressed");
+    const unsubscribe = useMovieStore.subscribe((s) =>
+      root.toggleAttribute("data-active", s.hoveredMovieId !== null)
+    );
+
+    window.addEventListener("pointermove", onMove, { passive: true });
+    window.addEventListener("pointerdown", onDown);
+    window.addEventListener("pointerup", onUp);
+    document.documentElement.addEventListener("pointerleave", onLeave);
+    wake();
+    return () => {
+      cancelAnimationFrame(frame);
+      unsubscribe();
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("pointerup", onUp);
+      document.documentElement.removeEventListener("pointerleave", onLeave);
+    };
   }, []);
 
   return (
-    <div
-      ref={cursorRef}
-      style={{
-        pointerEvents: "none",
-        position: "fixed",
-        top: 0,
-        left: 0,
-        zIndex: 110,
-        width: "2rem",
-        height: "2rem",
-        borderRadius: "9999px",
-        border: "1.5px solid rgba(255,255,255,0.7)",
-        background: "rgba(255,255,255,0.06)",
-        boxShadow: "0 0 12px rgba(255,255,255,0.25)",
-        willChange: "transform",
-      }}
-    />
+    <div ref={rootRef} className="cursor" aria-hidden>
+      <div ref={ringRef} style={{ position: "absolute", willChange: "transform" }}>
+        <div className="cursor-ring" />
+      </div>
+      <div ref={dotRef} style={{ position: "absolute", willChange: "transform" }}>
+        <div className="cursor-dot" />
+      </div>
+    </div>
   );
 }
