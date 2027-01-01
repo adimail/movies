@@ -1,108 +1,150 @@
-import { useFrame } from "@react-three/fiber";
+import { useEffect, type RefObject } from "react";
+import { useFrame, useThree } from "@react-three/fiber";
 import * as THREE from "three";
+import { clamp, damp, flight, smoothDamp } from "../flight";
 import { useMovieStore } from "../store";
-import { CardEntry } from "../types";
-import { PARALLAX_RANGE } from "../constants";
+import type { CardEntry } from "../types";
+import {
+  CRUISE_SPEED,
+  DRIFT_X,
+  DRIFT_Y,
+  INSPECT_DISTANCE,
+  MAX_THRUST,
+  PARALLAX_RANGE,
+  STRAFE_SPEED,
+  WHEEL_FRICTION,
+} from "../constants";
 
-const _currentLookAt = new THREE.Vector3();
-const _desiredLookAt = new THREE.Vector3();
-const _blended = new THREE.Vector3();
-const _targetPos = new THREE.Vector3();
+const BASE_FOV = 60;
+/** How far behind its resting place the camera starts when the scene opens. */
+const INTRO_DISTANCE = 26;
+const STEER_DEADZONE = 0.15;
 
-export function useCameraMotion(
-  cards: React.RefObject<Map<string, CardEntry>>,
-  entryAnimDone: React.RefObject<boolean>,
-  fadeIn?: boolean
-) {
-  useFrame(({ camera: cam, pointer }) => {
-    if (!entryAnimDone.current && fadeIn) {
-      cam.position.z += (15 - cam.position.z) * 0.04;
-      if (Math.abs(cam.position.z - 15) < 0.1) entryAnimDone.current = true;
-    }
+/** The card a jump is heading for: the one that was clicked, or the nearest one ahead. */
+export function findJumpCard(cards: Map<string, CardEntry>, movieId: string): CardEntry | null {
+  const clicked = flight.jumpInstanceId ? cards.get(flight.jumpInstanceId) : undefined;
+  if (clicked && clicked.movie.id === movieId && !clicked.leaving) return clicked;
 
+  let nearest: CardEntry | null = null;
+  for (const entry of cards.values()) {
+    if (entry.movie.id !== movieId || entry.leaving || entry.flipTo) continue;
+    if (entry.restZ > flight.position.z - 6) continue;
+    if (!nearest || entry.restZ > nearest.restZ) nearest = entry;
+  }
+  return nearest;
+}
+
+export function useCameraMotion(cards: RefObject<Map<string, CardEntry>>) {
+  const camera = useThree((s) => s.camera) as THREE.PerspectiveCamera;
+
+  useEffect(() => {
+    camera.rotation.order = "YXZ";
+    flight.target.z = Math.min(flight.target.z, flight.maxZ);
+    flight.position.x = flight.target.x;
+    flight.position.y = flight.target.y;
+    flight.position.z = flight.target.z;
+    flight.velocity.x = flight.velocity.y = flight.velocity.z = 0;
+    flight.thrust = flight.cruise = flight.throttle = 0;
+    if (!useMovieStore.getState().settings.reduceMotion) flight.position.z += INTRO_DISTANCE;
+    intro = 1;
+    focus = 0;
+  }, [camera]);
+
+  useFrame((_, rawDelta) => {
+    // A background tab can hand back a huge delta; never integrate more than a few frames of it.
+    const dt = Math.min(rawDelta, 1 / 20);
     const state = useMovieStore.getState();
-    const target = state.cameraTarget;
-    const cursor = state.cursorNDC;
-    const s = state.settings;
-    const menuOpen = state.isSettingsOpen || state.isHelpOpen;
-    const motionMultiplier = menuOpen ? 0.5 : 1;
+    const { reduceMotion, flightSpeed } = state.settings;
+    const { target, position, velocity, steer, cursor } = flight;
 
-    let jumpTargetCard: CardEntry | null = null;
-    if (state.jumpTargetMovieId && cards.current) {
-      const jumpId = state.jumpTargetMovieId;
-      let minDist = Infinity;
+    steer.x = damp(steer.x, cursor.x, 6, dt);
+    steer.y = damp(steer.y, cursor.y, 6, dt);
 
-      for (const entry of cards.current.values()) {
-        if (entry.movieId === jumpId) {
-          const dist = entry.worldZ - cam.position.z;
-          if (entry.worldZ < cam.position.z && Math.abs(dist) < minDist) {
-            minDist = Math.abs(dist);
-            jumpTargetCard = entry;
-          }
+    const jumping = state.jumpTargetMovieId;
+    const inspecting = state.selectedMovieId !== null;
+    const jumpCard = jumping ? findJumpCard(cards.current, jumping) : null;
+
+    if (jumpCard) {
+      target.x = jumpCard.restX;
+      target.y = jumpCard.restY;
+      target.z = jumpCard.restZ + INSPECT_DISTANCE;
+      flight.thrust = flight.cruise = 0;
+      intro = 0;
+    } else if (!inspecting) {
+      flight.thrust *= Math.exp(-WHEEL_FRICTION * dt);
+      if (Math.abs(flight.thrust) < 0.02) flight.thrust = 0;
+      flight.thrust = clamp(flight.thrust, -MAX_THRUST, MAX_THRUST);
+      flight.cruise = damp(
+        flight.cruise,
+        flight.throttle * CRUISE_SPEED * flightSpeed,
+        flight.throttle !== 0 ? 2.5 : 4.5,
+        dt
+      );
+
+      const travelled = (flight.thrust + flight.cruise) * dt;
+      const nextZ = clamp(target.z - travelled, flight.minZ, flight.maxZ);
+      const moved = Math.abs(nextZ - target.z);
+      if (nextZ !== target.z - travelled) flight.thrust = 0;
+      target.z = nextZ;
+
+      // Steering bends the path, so it keeps curving for as long as the glide lasts.
+      const reach = Math.hypot(steer.x, steer.y);
+      const bend = Math.max(0, reach - STEER_DEADZONE) / (1 - STEER_DEADZONE) / (reach || 1);
+      target.x += steer.x * bend * moved * DRIFT_X + flight.strafe.x * STRAFE_SPEED * dt;
+      target.y += steer.y * bend * moved * DRIFT_Y + flight.strafe.y * STRAFE_SPEED * dt;
+    }
+
+    intro = damp(intro, 0, 1.6, dt);
+    const smoothTime = reduceMotion ? 0.08 : jumpCard ? 0.34 : 0.14 + intro * 0.7;
+    const maxSpeed = jumpCard ? 190 : 400;
+    smoothDamp(position, target, velocity, "x", smoothTime, maxSpeed, dt);
+    smoothDamp(position, target, velocity, "y", smoothTime, maxSpeed, dt);
+    smoothDamp(position, target, velocity, "z", smoothTime, maxSpeed, dt);
+
+    if (jumpCard && jumping) {
+      const remaining = Math.hypot(
+        target.x - position.x,
+        target.y - position.y,
+        target.z - position.z
+      );
+      if (remaining < 0.7) {
+        if (state.openDetailsOnJump) {
+          flight.jumpInstanceId = jumpCard.instanceId;
+          state.setSelectedMovieId(jumping);
         }
-      }
-
-      if (jumpTargetCard) {
-        const destX = jumpTargetCard.group.position.x;
-        const destY = jumpTargetCard.group.position.y;
-        const destZ = jumpTargetCard.group.position.z + 14;
-
-        const dx = destX - target.x;
-        const dy = destY - target.y;
-        const dz = destZ - target.z;
-
-        state.setCameraTarget(target.x + dx * 0.1, target.y + dy * 0.1, target.z + dz * 0.1);
-
-        const distToCam = Math.sqrt(
-          Math.pow(destX - cam.position.x, 2) +
-            Math.pow(destY - cam.position.y, 2) +
-            Math.pow(destZ - cam.position.z, 2)
-        );
-
-        if (distToCam < 2.5 || (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5 && Math.abs(dz) < 0.5)) {
-          if (state.openDetailsOnJump) {
-            state.setSelectedMovieId(jumpId);
-          }
-          state.setJumpTargetMovieId(null);
-        }
-      } else {
-        state.nudgeCameraTarget(0, 0, -3 * 1.5);
+        state.setJumpTargetMovieId(null);
       }
     }
 
-    if (!state.selectedMovieId) {
-      const parallaxX = s.reduceMotion ? 0 : pointer.x * PARALLAX_RANGE * motionMultiplier;
-      const parallaxY = s.reduceMotion ? 0 : pointer.y * PARALLAX_RANGE * motionMultiplier;
+    const speed = Math.abs(velocity.z);
+    flight.warp = damp(flight.warp, clamp((speed - 6) / 110, 0, 1), 6, dt);
 
-      cam.position.x += target.x + parallaxX - cam.position.x;
-      cam.position.y += target.y + parallaxY - cam.position.y;
-      cam.position.z += target.z - cam.position.z;
+    // While closing in on a card the free-look fades out, so it lands dead centre.
+    focus = damp(focus, jumpCard || inspecting ? 1 : 0, jumpCard ? 5 : 3, dt);
+    const menuOpen = state.isSettingsOpen || state.isHelpOpen || state.isBookmarkDrawerOpen;
+    const look = reduceMotion ? 0 : (1 - focus) * (menuOpen ? 0.5 : 1);
+    freedom = damp(freedom, look, 8, dt);
 
-      if (!s.reduceMotion) {
-        cam.getWorldDirection(_currentLookAt);
+    const offsetX = steer.x * PARALLAX_RANGE * freedom;
+    const offsetY = steer.y * PARALLAX_RANGE * freedom;
+    camera.position.set(position.x + offsetX, position.y + offsetY, position.z);
 
-        if (state.jumpTargetMovieId && jumpTargetCard) {
-          _desiredLookAt
-            .set(
-              jumpTargetCard.group.position.x,
-              jumpTargetCard.group.position.y,
-              jumpTargetCard.group.position.z
-            )
-            .sub(cam.position)
-            .normalize();
-        } else {
-          const lookAtX = target.x + cursor.x * 8 * motionMultiplier;
-          const lookAtY = target.y + cursor.y * 8 * motionMultiplier;
-          const lookAtZ = target.z - 20;
-          _desiredLookAt.set(lookAtX, lookAtY, lookAtZ).sub(cam.position).normalize();
-        }
+    const yaw = -Math.atan2(steer.x * 8 * freedom - offsetX, 20);
+    const pitch = Math.atan2(steer.y * 8 * freedom - offsetY, 20);
+    const bank = reduceMotion ? 0 : clamp(-velocity.x * 0.006, -0.14, 0.14) * (1 - focus * 0.5);
+    roll = damp(roll, bank, 5, dt);
+    camera.rotation.set(pitch, yaw, roll);
 
-        _blended.copy(_currentLookAt).lerp(_desiredLookAt, 0.05).normalize();
-        _targetPos.copy(cam.position).add(_blended);
-        cam.lookAt(_targetPos);
-      } else if (state.jumpTargetMovieId && jumpTargetCard) {
-        cam.lookAt(jumpTargetCard.group.position);
-      }
+    const fov = BASE_FOV + (reduceMotion ? 0 : flight.warp * 14);
+    if (Math.abs(camera.fov - fov) > 0.01) {
+      camera.fov = fov;
+      camera.updateProjectionMatrix();
     }
   });
 }
+
+/** Presentation state of the single camera rig. */
+let intro = 1;
+let focus = 0;
+let freedom = 1;
+let roll = 0;

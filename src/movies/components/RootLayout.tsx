@@ -1,224 +1,100 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Outlet, useLocation, useNavigate } from "@tanstack/react-router";
+import { useEffect, useMemo, useRef } from "react";
+import { Outlet, useLocation, useRouter } from "@tanstack/react-router";
+import { AnimatePresence, domAnimation, LazyMotion } from "framer-motion";
+import { useShallow } from "zustand/shallow";
 import { useMovies } from "../hooks/useMovies";
-import { useMovieStore } from "../store";
-import { generateSpatialData } from "../math";
-import { SpatialMovie, SCORE_KEYS } from "../types";
+import { isMobileViewport, useMovieStore } from "../store";
+import { generateSpatialData, genreScore } from "../math";
+import { holdPosition, setPointer } from "../flight";
 import { MoviesContext } from "../context";
-import { MovieDetail } from "./MovieDetail";
-import { SettingsMenu } from "./SettingsMenu";
-import { HelpMenu } from "./HelpMenu";
+import { setAmbience } from "../utils/ambience";
+import { closeDetailsOnBack } from "../utils/backButton";
+import { goToMovie, goToRandomMovie, passesFilters } from "../utils/filterUtils";
+import type { SpatialMovie } from "../types";
 import { BookmarkDrawer } from "./BookmarkDrawer";
+import { HelpMenu } from "./HelpMenu";
+import { MovieDetail } from "./MovieDetail";
 import { SearchBar } from "./SearchBar";
-import { Settings, HelpCircle, X, Bookmark, LayoutGrid, Box, Library } from "lucide-react";
+import { SettingsMenu } from "./SettingsMenu";
+import { TopBar, VIEWS } from "./TopBar";
+
+const EMPTY: SpatialMovie[] = [];
 
 export function RootLayout() {
-  const { data, isLoading, isError } = useMovies();
-  const location = useLocation();
-  const navigate = useNavigate();
+  const { movies, isLoading, isError, retry } = useMovies();
+  const spatialMovies = useMemo(() => (movies ? generateSpatialData(movies) : EMPTY), [movies]);
 
   const {
     selectedMovieId,
-    setSelectedMovieId,
-    isPanelExpanded,
     isSettingsOpen,
-    setSettingsOpen,
     isHelpOpen,
-    setHelpOpen,
     isBookmarkDrawerOpen,
-    setBookmarkDrawerOpen,
     isMobile,
-    setIsMobile,
-    settings,
-    hasSeenTutorial,
-    hasSeenGridTutorial,
-    setHasSeenGridTutorial,
-    setHoveredMovieClientPos,
-    setJumpTargetMovieId,
-  } = useMovieStore();
+    muted,
+    favoritesOnly,
+    selectedGenres,
+  } = useMovieStore(
+    useShallow((s) => ({
+      selectedMovieId: s.selectedMovieId,
+      isSettingsOpen: s.isSettingsOpen,
+      isHelpOpen: s.isHelpOpen,
+      isBookmarkDrawerOpen: s.isBookmarkDrawerOpen,
+      isMobile: s.isMobile,
+      muted: s.settings.muted,
+      favoritesOnly: s.settings.favoritesOnly,
+      selectedGenres: s.settings.selectedGenres,
+    }))
+  );
 
-  const [spatialMovies, setSpatialMovies] = useState<SpatialMovie[]>([]);
-  const urlParsed = useRef(false);
+  // Depends on the filters alone: dragging an unrelated slider must not rebuild the views.
+  const filteredMovies = useMemo(() => {
+    const filtered = spatialMovies.filter((movie) =>
+      passesFilters(movie, { favoritesOnly, selectedGenres })
+    );
+    if (selectedGenres.length > 0) {
+      filtered.sort((a, b) => genreScore(b, selectedGenres) - genreScore(a, selectedGenres));
+    }
+    return filtered;
+  }, [spatialMovies, favoritesOnly, selectedGenres]);
 
-  const currentPath = location.pathname;
+  const context = useMemo(
+    () => ({ spatialMovies, filteredMovies }),
+    [spatialMovies, filteredMovies]
+  );
 
   const selectedMovie = useMemo(
-    () => spatialMovies.find((m) => m.id === selectedMovieId),
+    () => spatialMovies.find((movie) => movie.id === selectedMovieId),
     [spatialMovies, selectedMovieId]
   );
 
-  const filteredMovies = useMemo(() => {
-    const { selectedGenres, favoritesOnly } = settings;
-    const filtered = spatialMovies.filter((m) => {
-      if (favoritesOnly && !m.favorite) return false;
+  useSharedLink(spatialMovies);
+  useGlobalInput(filteredMovies);
+  usePreloadViews();
 
-      if (selectedGenres.length > 0) {
-        const hasGenre = selectedGenres.some((key) => {
-          const idx = SCORE_KEYS.indexOf(key as (typeof SCORE_KEYS)[number]);
-          return idx !== -1 && m.scores[idx] >= 6;
-        });
-        if (!hasGenre) return false;
-      }
-      return true;
-    });
-
-    if (selectedGenres.length > 0) {
-      filtered.sort((a, b) => {
-        const scoreA = selectedGenres.reduce((acc, key) => {
-          const idx = SCORE_KEYS.indexOf(key as (typeof SCORE_KEYS)[number]);
-          return acc + (idx !== -1 ? a.scores[idx] : 0);
-        }, 0);
-        const scoreB = selectedGenres.reduce((acc, key) => {
-          const idx = SCORE_KEYS.indexOf(key as (typeof SCORE_KEYS)[number]);
-          return acc + (idx !== -1 ? b.scores[idx] : 0);
-        }, 0);
-        return scoreB - scoreA;
-      });
-    }
-
-    return filtered;
-  }, [spatialMovies, settings]);
-
-  const activeFilterCount = useMemo(() => {
-    let count = settings.selectedGenres.length;
-    if (settings.favoritesOnly) count++;
-    return count;
-  }, [settings]);
-
-  useEffect(() => {
-    if (data?.movies) setSpatialMovies(generateSpatialData(data.movies));
-  }, [data]);
-
-  useEffect(() => {
-    if (spatialMovies.length === 0 || urlParsed.current) return;
-    urlParsed.current = true;
-    const params = new URLSearchParams(window.location.search);
-    const title = params.get("movie");
-    const id = params.get("id");
-    if (title) {
-      const matches = spatialMovies.filter((m) => m.title.toLowerCase() === title.toLowerCase());
-      let target: SpatialMovie | null | undefined = null;
-      if (matches.length === 1) target = matches[0];
-      else if (matches.length > 1 && id) target = matches.find((m) => m.id === id);
-      else if (matches.length > 1) target = matches[0];
-
-      if (target) {
-        setJumpTargetMovieId(target.id, true);
-      }
-      const newUrl = new URL(window.location.href);
-      newUrl.searchParams.delete("movie");
-      newUrl.searchParams.delete("id");
-      window.history.replaceState({}, "", newUrl.toString());
-    }
-  }, [spatialMovies, setJumpTargetMovieId]);
-
-  useEffect(() => {
-    const check = () => {
-      const mobile = window.innerWidth < 768;
-      setIsMobile(mobile);
-    };
-    check();
-    window.addEventListener("resize", check);
-    return () => window.removeEventListener("resize", check);
-  }, [setIsMobile]);
-
-  useEffect(() => {
-    if (!isMobile) {
-      const onMouseMove = (e: MouseEvent) => {
-        const ndcX = (e.clientX / window.innerWidth) * 2 - 1;
-        const ndcY = -((e.clientY / window.innerHeight) * 2 - 1);
-        useMovieStore.getState().setCursorNDC(ndcX, ndcY);
-        setHoveredMovieClientPos({ x: e.clientX, y: e.clientY });
-      };
-      window.addEventListener("mousemove", onMouseMove);
-      return () => window.removeEventListener("mousemove", onMouseMove);
-    }
-  }, [isMobile, setHoveredMovieClientPos]);
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (
-        document.activeElement?.tagName === "INPUT" ||
-        document.activeElement?.tagName === "TEXTAREA"
-      ) {
-        return;
-      }
-
-      if (e.code === "Space" || e.key === " ") {
-        e.preventDefault();
-        if (filteredMovies.length > 0) {
-          const randomMovie =
-            filteredMovies[Math.floor(Math.random() * filteredMovies.length)];
-          if (currentPath === "/") {
-            setJumpTargetMovieId(randomMovie.id, false);
-          } else {
-            setSelectedMovieId(randomMovie.id);
-          }
-        }
-        return;
-      }
-
-      if (e.key === "Escape") {
-        setSelectedMovieId(null);
-        setJumpTargetMovieId(null);
-      }
-
-      if (e.key === "s" || e.key === "S" || e.key === ",") {
-        e.preventDefault();
-        setSettingsOpen(!isSettingsOpen);
-      }
-
-      if (e.key === "?") {
-        if (!isMobile) {
-          e.preventDefault();
-          setHelpOpen(!isHelpOpen);
-        }
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [
-    setSelectedMovieId,
-    setJumpTargetMovieId,
-    setSettingsOpen,
-    isSettingsOpen,
-    isHelpOpen,
-    setHelpOpen,
-    isMobile,
-    filteredMovies,
-    currentPath,
-  ]);
-
-  const cycleView = () => {
-    if (currentPath === "/") {
-      navigate({ to: "/grid" });
-      if (!hasSeenGridTutorial) setHasSeenGridTutorial(true);
-    } else if (currentPath === "/grid") {
-      navigate({ to: "/shelf" });
-    } else {
-      navigate({ to: "/" });
-    }
-  };
+  useEffect(() => setAmbience(!muted), [muted]);
+  useEffect(closeDetailsOnBack, []);
 
   if (isLoading) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#050505]">
-        <div className="h-4 w-4 animate-ping rounded-full bg-[#EBE8E1] opacity-75" />
+      <div className="loader" role="status" aria-label="Loading movies">
+        <div className="loader-cards">
+          {[0, 1, 2].map((i) => (
+            <span key={i} style={{ "--i": i } as React.CSSProperties} />
+          ))}
+        </div>
       </div>
     );
   }
 
-  if (isError || !data) {
+  if (isError) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#050505]">
-        <div className="text-center font-mono text-sm text-gray-500">
-          The universe failed to load.
-          <br />
-          <button
-            onClick={() => window.location.reload()}
-            className="mt-4 underline hover:text-white"
-          >
-            Try again.
+      <div className="loader">
+        <div style={{ width: "min(20rem, 90vw)", textAlign: "center", fontSize: "0.875rem" }}>
+          <p style={{ marginBottom: "1.25rem", color: "var(--ink-2)" }}>
+            The movie list could not be loaded. Check your connection and try again.
+          </p>
+          <button type="button" className="wide-btn" onClick={retry}>
+            Try again
           </button>
         </div>
       </div>
@@ -226,231 +102,147 @@ export function RootLayout() {
   }
 
   return (
-    <MoviesContext.Provider value={{ spatialMovies, filteredMovies }}>
-      <div
-        className="relative h-screen w-screen overflow-hidden bg-[#050505]"
-        style={{
-          transition: "background-color 1s ease",
-          backgroundColor: isPanelExpanded ? "#010101" : "#050505",
-        }}
-      >
-        <a
-          href="https://adimail.github.io/"
-          target="_blank"
-          rel="noopener noreferrer"
-          style={{
-            position: "fixed",
-            top: "1rem",
-            left: "1rem",
-            zIndex: 60,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            width: "2.5rem",
-            height: "2.5rem",
-            borderRadius: "8px",
-            overflow: "hidden",
-            background: "rgba(0,0,0,0.6)",
-            border: "1px solid rgba(255,255,255,0.15)",
-            backdropFilter: "blur(12px)",
-            transition: "all 0.2s ease",
-          }}
-        >
-          <img
-            src="https://adimail.github.io/sonchafa.png"
-            alt="Sonchafa"
-            style={{
-              width: "100%",
-              height: "100%",
-              objectFit: "cover",
-            }}
-          />
-        </a>
-
-        <Outlet />
-
-        <SearchBar allMovies={spatialMovies} filteredMovies={filteredMovies} />
-
-        <button
-          onClick={cycleView}
-          title={
-            currentPath === "/"
-              ? "Switch to Grid View"
-              : currentPath === "/grid"
-                ? "Switch to Shelf View"
-                : "Switch to 3D Space"
-          }
-          style={{
-            position: "fixed",
-            top: "1rem",
-            right: isMobile ? "7rem" : "10rem",
-            zIndex: 60,
-            width: "2.5rem",
-            height: "2.5rem",
-            borderRadius: "8px",
-            background: "rgba(0,0,0,0.6)",
-            border: "1px solid rgba(255,255,255,0.15)",
-            backdropFilter: "blur(12px)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            color: "#fff",
-            cursor: "pointer",
-            transition: "all 0.2s ease",
-          }}
-        >
-          {currentPath === "/" ? (
-            <LayoutGrid size={18} />
-          ) : currentPath === "/grid" ? (
-            <Library size={18} />
-          ) : (
-            <Box size={18} />
-          )}
-        </button>
-
-        {hasSeenTutorial && !hasSeenGridTutorial && currentPath === "/" && (
-          <div
-            className="animate-bounce"
-            style={{
-              position: "fixed",
-              top: "4.25rem",
-              right: "10rem",
-              zIndex: 60,
-              background: "#d7a050",
-              color: "#000",
-              padding: "0.5rem 0.75rem",
-              borderRadius: "6px",
-              fontFamily: "monospace",
-              fontSize: "0.7rem",
-              fontWeight: "bold",
-              whiteSpace: "nowrap",
-              pointerEvents: "none",
-            }}
-          >
-            <div
-              style={{
-                position: "absolute",
-                top: "-6px",
-                right: "1.25rem",
-                transform: "translateX(50%)",
-                width: 0,
-                height: 0,
-                borderLeft: "6px solid transparent",
-                borderRight: "6px solid transparent",
-                borderBottom: "6px solid #d7a050",
-              }}
+    <LazyMotion features={domAnimation} strict>
+      <MoviesContext.Provider value={context}>
+        {/* Everything behind an open movie is inert, which also keeps keyboard focus inside it. */}
+        <div style={{ position: "relative", height: "100%", overflow: "hidden" }} inert={!!selectedMovie}>
+          <Outlet />
+          <TopBar />
+          <SearchBar movies={spatialMovies} />
+          <AnimatePresence>
+            {isSettingsOpen && <SettingsMenu key="settings" matchCount={filteredMovies.length} />}
+            {isHelpOpen && !isMobile && <HelpMenu key="help" />}
+            {isBookmarkDrawerOpen && <BookmarkDrawer key="bookmarks" movies={spatialMovies} />}
+          </AnimatePresence>
+        </div>
+        <AnimatePresence>
+          {selectedMovie && (
+            <MovieDetail
+              key="detail"
+              movie={selectedMovie}
+              allMovies={spatialMovies}
+              siblings={filteredMovies}
             />
-            Click here for Grid &amp; Shelf View!
-          </div>
-        )}
-
-        <button
-          id="bookmark-btn"
-          onClick={() => setBookmarkDrawerOpen(!isBookmarkDrawerOpen)}
-          style={{
-            position: "fixed",
-            top: "1rem",
-            right: isMobile ? "4rem" : "7rem",
-            zIndex: 60,
-            width: "2.5rem",
-            height: "2.5rem",
-            borderRadius: "8px",
-            background: isBookmarkDrawerOpen ? "rgba(255,255,255,0.2)" : "rgba(0,0,0,0.6)",
-            border: `1px solid ${isBookmarkDrawerOpen ? "rgba(255,255,255,0.4)" : "rgba(255,255,255,0.15)"}`,
-            backdropFilter: "blur(12px)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            color: "#fff",
-            cursor: "pointer",
-            transition: "all 0.2s ease",
-          }}
-        >
-          {isBookmarkDrawerOpen ? <X size={18} /> : <Bookmark size={18} />}
-        </button>
-
-        {!isMobile && (
-          <button
-            id="help-btn"
-            onClick={() => setHelpOpen(!isHelpOpen)}
-            style={{
-              position: "fixed",
-              top: "1rem",
-              right: "4rem",
-              zIndex: 60,
-              width: "2.5rem",
-              height: "2.5rem",
-              borderRadius: "8px",
-              background: isHelpOpen ? "rgba(255,255,255,0.2)" : "rgba(0,0,0,0.6)",
-              border: `1px solid ${isHelpOpen ? "rgba(255,255,255,0.4)" : "rgba(255,255,255,0.15)"}`,
-              backdropFilter: "blur(12px)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              color: "#fff",
-              cursor: "pointer",
-              transition: "all 0.2s ease",
-            }}
-          >
-            {isHelpOpen ? <X size={18} /> : <HelpCircle size={18} />}
-          </button>
-        )}
-
-        <button
-          id="settings-btn"
-          onClick={() => setSettingsOpen(!isSettingsOpen)}
-          style={{
-            position: "fixed",
-            top: "1rem",
-            right: "1rem",
-            zIndex: 60,
-            width: "2.5rem",
-            height: "2.5rem",
-            borderRadius: "8px",
-            background: isSettingsOpen ? "rgba(255,255,255,0.2)" : "rgba(0,0,0,0.6)",
-            border: `1px solid ${isSettingsOpen ? "rgba(255,255,255,0.4)" : "rgba(255,255,255,0.15)"}`,
-            backdropFilter: "blur(12px)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            color: "#fff",
-            cursor: "pointer",
-            transition: "all 0.2s ease",
-          }}
-        >
-          {isSettingsOpen ? <X size={18} /> : <Settings size={18} />}
-          {activeFilterCount > 0 && !isSettingsOpen && (
-            <div
-              style={{
-                position: "absolute",
-                top: "-0.25rem",
-                right: "-0.25rem",
-                background: "#d7a050",
-                color: "#000",
-                borderRadius: "50%",
-                width: "1.1rem",
-                height: "1.1rem",
-                fontSize: "0.6rem",
-                fontWeight: "bold",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                fontFamily: "monospace",
-                boxShadow: "0 0 4px rgba(0,0,0,0.5)",
-              }}
-            >
-              {activeFilterCount}
-            </div>
           )}
-        </button>
-
-        {isSettingsOpen && <SettingsMenu />}
-        {isHelpOpen && !isMobile && <HelpMenu />}
-        {isBookmarkDrawerOpen && <BookmarkDrawer movies={spatialMovies} />}
-        {selectedMovie && currentPath !== "/shelf" && (
-          <MovieDetail movie={selectedMovie} allMovies={spatialMovies} />
-        )}
-      </div>
-    </MoviesContext.Provider>
+        </AnimatePresence>
+      </MoviesContext.Provider>
+    </LazyMotion>
   );
+}
+
+/** Opens the movie from a shared `?movie=` link once, then tidies the address bar. */
+function useSharedLink(movies: SpatialMovie[]) {
+  const handled = useRef(false);
+
+  useEffect(() => {
+    if (movies.length === 0 || handled.current) return;
+    handled.current = true;
+    const url = new URL(window.location.href);
+    const title = url.searchParams.get("movie")?.toLowerCase();
+    if (!title) return;
+
+    const id = url.searchParams.get("id");
+    const matches = movies.filter((movie) => movie.title.toLowerCase() === title);
+    const target = matches.find((movie) => movie.id === id) ?? matches[0];
+    if (target) goToMovie(target);
+
+    url.searchParams.delete("movie");
+    url.searchParams.delete("id");
+    window.history.replaceState(window.history.state, "", url);
+  }, [movies]);
+}
+
+/** Fetches the code of the other views while idle, so switching to them is instant. */
+function usePreloadViews() {
+  const router = useRouter();
+
+  useEffect(() => {
+    const preload = () => VIEWS.forEach(({ to }) => router.preloadRoute({ to }).catch(() => {}));
+    if (!("requestIdleCallback" in window)) {
+      const timer = setTimeout(preload, 2500);
+      return () => clearTimeout(timer);
+    }
+    const timer = setTimeout(() => requestIdleCallback(preload), 1500);
+    return () => clearTimeout(timer);
+  }, [router]);
+}
+
+function useGlobalInput(filteredMovies: SpatialMovie[]) {
+  const router = useRouter();
+  const { pathname } = useLocation();
+  const moviesRef = useRef(filteredMovies);
+  moviesRef.current = filteredMovies;
+
+  useEffect(() => {
+    const state = useMovieStore.getState;
+
+    const onResize = () => {
+      const mobile = isMobileViewport();
+      if (state().isMobile !== mobile) state().setIsMobile(mobile);
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (e.pointerType !== "touch") setPointer(e.clientX, e.clientY);
+    };
+
+    // A clicked button keeps focus, which would make Space press it again instead of jumping.
+    const onClick = (e: MouseEvent) => {
+      const focused = document.activeElement;
+      if (e.detail > 0 && focused instanceof HTMLButtonElement) focused.blur();
+      if (e.detail > 0 && focused instanceof HTMLAnchorElement) focused.blur();
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const s = state();
+      const focused = document.activeElement;
+      const isTyping = focused?.matches("input:not([type=range]), textarea") ?? false;
+      if (isTyping) return;
+
+      if (e.key === "Escape") {
+        // One layer at a time, topmost first.
+        if (s.selectedMovieId) s.setSelectedMovieId(null);
+        else if (s.isSettingsOpen || s.isHelpOpen || s.isBookmarkDrawerOpen) s.closeMenus();
+        else if (s.isPanelExpanded) s.setPanelExpanded(false);
+        else if (s.jumpTargetMovieId) {
+          s.setJumpTargetMovieId(null);
+          holdPosition();
+        }
+        return;
+      }
+
+      if (e.metaKey || e.ctrlKey || e.altKey || s.selectedMovieId) return;
+
+      if (e.key === " ") {
+        if (focused?.matches("button, a, input, [role=dialog]")) return;
+        e.preventDefault();
+        goToRandomMovie(moviesRef.current);
+      } else if (e.key === "s" || e.key === "S" || e.key === ",") {
+        s.setSettingsOpen(!s.isSettingsOpen);
+      } else if (e.key === "?" && !s.isMobile) {
+        s.setHelpOpen(!s.isHelpOpen);
+      } else if (e.key === "1" || e.key === "2" || e.key === "3") {
+        router.navigate({ to: VIEWS[Number(e.key) - 1].to });
+      }
+    };
+
+    window.addEventListener("resize", onResize);
+    window.addEventListener("pointermove", onPointerMove, { passive: true });
+    window.addEventListener("click", onClick);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("click", onClick);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [router]);
+
+  // A jump belongs to the view it was started in, unless it is still waiting for that view.
+  const previousPath = useRef(pathname);
+  useEffect(() => {
+    if (previousPath.current === pathname) return;
+    previousPath.current = pathname;
+    useMovieStore.getState().closeMenus();
+    useMovieStore.getState().setJumpTargetMovieId(null);
+  }, [pathname]);
 }

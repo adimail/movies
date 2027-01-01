@@ -1,79 +1,58 @@
+import { useEffect, useRef, type CSSProperties } from "react";
+import { flight, onSteer } from "../flight";
 import { useMovieStore } from "../store";
 
+const POLES: { label: string; axis: "x" | "y"; sign: 1 | -1; style: CSSProperties }[] = [
+  {
+    label: "Light / Comedic",
+    axis: "y",
+    sign: 1,
+    style: { top: "4.75rem", left: "50%", transform: "translateX(-50%)" },
+  },
+  {
+    label: "Dark / Tense",
+    axis: "y",
+    sign: -1,
+    style: { bottom: "1.75rem", left: "50%", transform: "translateX(-50%)" },
+  },
+  {
+    label: "Grounded / Reality",
+    axis: "x",
+    sign: -1,
+    style: { left: "1.75rem", top: "50%", writingMode: "vertical-rl", transform: "translateY(-50%) rotate(180deg)" },
+  },
+  {
+    label: "Fantasy / Sci-Fi",
+    axis: "x",
+    sign: 1,
+    style: { right: "1.75rem", top: "50%", writingMode: "vertical-rl", transform: "translateY(-50%)" },
+  },
+];
+
+const opacityFor = (amount: number) => String(0.28 + Math.max(0, amount) * 0.72);
+
 export function GenreCompass() {
-  const { cursorNDC, isPanelExpanded, selectedMovieId } = useMovieStore();
+  const isHidden = useMovieStore((s) => s.isPanelExpanded || s.selectedMovieId !== null);
+  const ref = useRef<HTMLDivElement>(null);
 
-  if (isPanelExpanded || selectedMovieId) return null;
-
-  const getOpacity = (value: number, direction: 1 | -1) => {
-    const intensity = value * direction;
-    return intensity > 0 ? 0.15 + intensity * 0.6 : 0.15;
-  };
-
-  const baseStyle: React.CSSProperties = {
-    position: "absolute",
-    fontFamily: "monospace",
-    fontSize: "0.65rem",
-    letterSpacing: "0.2em",
-    textTransform: "uppercase",
-    color: "#EBE8E1",
-    pointerEvents: "none",
-    transition: "opacity 0.1s ease-out",
-    zIndex: 20,
-    textShadow: "0 2px 10px rgba(0,0,0,0.8)",
-  };
+  useEffect(() => {
+    const update = () => {
+      POLES.forEach(({ axis, sign }, i) => {
+        const pole = ref.current?.children[i] as HTMLElement | undefined;
+        if (pole) pole.style.opacity = opacityFor(flight.cursor[axis] * sign);
+      });
+    };
+    update();
+    return onSteer(update);
+  }, []);
 
   return (
-    <>
-      <div
-        style={{
-          ...baseStyle,
-          top: "4.5rem",
-          left: "50%",
-          transform: "translateX(-50%)",
-          opacity: getOpacity(cursorNDC.y, 1),
-        }}
-      >
-        LIGHT / COMEDIC
-      </div>
-
-      <div
-        style={{
-          ...baseStyle,
-          bottom: "4.5rem",
-          left: "50%",
-          transform: "translateX(-50%)",
-          opacity: getOpacity(cursorNDC.y, -1),
-        }}
-      >
-        DARK / TENSE
-      </div>
-
-      <div
-        style={{
-          ...baseStyle,
-          left: "2.5rem",
-          top: "50%",
-          transform: "translateY(-50%) rotate(-90deg)",
-          transformOrigin: "center",
-          opacity: getOpacity(cursorNDC.x, -1),
-        }}
-      >
-        GROUNDED / REALITY
-      </div>
-
-      <div
-        style={{
-          ...baseStyle,
-          right: "2.5rem",
-          top: "50%",
-          transform: "translateY(-50%) rotate(90deg)",
-          transformOrigin: "center",
-          opacity: getOpacity(cursorNDC.x, 1),
-        }}
-      >
-        FANTASY / SCI-FI
-      </div>
-    </>
+    <div ref={ref} style={{ opacity: isHidden ? 0 : 1, transition: "opacity 0.3s" }} aria-hidden>
+      {POLES.map(({ label, style }) => (
+        <div key={label} className="compass" style={style}>
+          {label}
+        </div>
+      ))}
+    </div>
   );
 }

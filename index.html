@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 
     <!-- Primary Meta Tags -->
     <title>Aditya's Movie List</title>
@@ -10,6 +10,11 @@
     <meta name="description" content="An interactive 3D spatial database of my personal movie collection. Explore a sprawling universe of films I've watched, liked, and organized" />
     <meta name="author" content="Aditya" />
     <meta name="theme-color" content="#050505" />
+
+    <!-- Open connections to the data and poster hosts before the app asks for them -->
+    <link rel="preconnect" href="https://zip-courtroom-dragonwarrior.vercel.app" crossorigin />
+    <link rel="preconnect" href="https://image.tmdb.org" crossorigin />
+    <link rel="preconnect" href="https://m.media-amazon.com" crossorigin />
 
     <!-- Favicons -->
     <link rel="icon" type="image/png" href="https://avatars.githubusercontent.com/u/120273675?v=4" />
@@ -29,6 +34,7 @@
   </head>
   <body>
     <div id="root"></div>
+    <noscript>This movie collection needs JavaScript to run.</noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

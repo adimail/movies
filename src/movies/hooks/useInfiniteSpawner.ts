@@ -1,243 +1,332 @@
-import { useRef, useEffect } from "react";
+import { useEffect, useRef, type RefObject } from "react";
 import { useFrame } from "@react-three/fiber";
 import * as THREE from "three";
-import { SpatialMovie } from "../types";
+import { clamp, damp, flight, START_Z } from "../flight";
 import { useMovieStore } from "../store";
-import { CardEntry } from "../types";
-import { createCard, disposeCard } from "../utils/cardBuilder";
-import { seededRandom, rankMoviesByDirection } from "../math";
+import type { CardEntry, SpatialMovie } from "../types";
+import { cardTime, createCard, disposeCard, drainCardPool, setCardMovie } from "../utils/cardBuilder";
+import { flushTextureUploads } from "../utils/textureUtils";
+import { rankMoviesByDirection, seededRandom } from "../math";
+import { findJumpCard } from "./useCameraMotion";
 import {
-  SPAWN_LOOKAHEAD,
-  CULL_BEHIND,
-  WAVE_DEPTH,
-  CARDS_PER_WAVE,
   BASE_SPREAD_X,
   BASE_SPREAD_Y,
+  CARDS_PER_WAVE,
+  CULL_BEHIND,
   EVAL_THRESHOLD,
+  FOG_FAR,
+  MAX_CARDS,
+  SPAWN_LOOKAHEAD,
+  WAVES_PER_FRAME,
+  WAVE_DEPTH,
 } from "../constants";
 
-const _scaleVec = new THREE.Vector3();
-const _dirToCard = new THREE.Vector3();
-const _camDir = new THREE.Vector3();
-const _cursorVec = new THREE.Vector2();
+/** How long a jump may wait for its movie to show up in the list, e.g. while filters clear. */
+const JUMP_PATIENCE = 0.6;
+
+const _toCard = new THREE.Vector3();
+const _forward = new THREE.Vector3();
+
+function placeCard(entry: CardEntry, spreadX: number, spreadY: number) {
+  entry.restX = entry.tunnelCenterX + entry.jitterX * spreadX;
+  entry.restY = entry.tunnelCenterY + entry.jitterY * spreadY;
+}
 
 export function useInfiniteSpawner(
-  moviesRef: React.RefObject<SpatialMovie[]>,
-  cards: React.RefObject<Map<string, CardEntry>>,
-  containerRef: React.RefObject<THREE.Group | null>
+  movies: SpatialMovie[],
+  cards: RefObject<Map<string, CardEntry>>,
+  containerRef: RefObject<THREE.Group | null>
 ) {
-  const waveCounter = useRef(0);
-  const lastEvalZ = useRef<number>(Infinity);
-  const lastEvalCursor = useRef(new THREE.Vector2(0, 0));
-  const lastSpawnedWave = useRef<Map<string, number>>(new Map());
-  const waveCounterReset = useMovieStore((s) => s.waveCounterReset);
+  const moviesRef = useRef(movies);
+  const wave = useRef(0);
+  const jumpCount = useRef(0);
+  const jumpWait = useRef(0);
+  const lastEvalZ = useRef(Infinity);
+  const lastEvalCursor = useRef({ x: 0, y: 0 });
+  const lastSpawnedWave = useRef(new Map<string, number>());
 
   useEffect(() => {
-    if (waveCounterReset === 0 || !cards.current) return;
-    cards.current.forEach((entry) => {
-      disposeCard(entry);
-      containerRef.current?.remove(entry.group);
-    });
-    cards.current.clear();
-    lastSpawnedWave.current.clear();
-    waveCounter.current = 0;
+    const live = cards.current;
+    return () => {
+      live.forEach(disposeCard);
+      live.clear();
+      drainCardPool();
+      flight.visibleMovies = [];
+      lastEvalZ.current = Infinity;
+    };
+  }, [cards]);
+
+  // A filter change rearranges the universe in place: cards that no longer match turn over to
+  // reveal one that does, rippling outwards from the camera.
+  useEffect(() => {
+    moviesRef.current = movies;
     lastEvalZ.current = Infinity;
-    lastEvalCursor.current.set(0, 0);
-  }, [waveCounterReset, cards, containerRef]);
+    lastSpawnedWave.current.clear();
+    if (cards.current.size === 0) return;
 
-  useFrame(({ camera: cam }) => {
-    if (!containerRef.current || !cards.current) return;
+    const allowed = new Map(movies.map((m) => [m.id, m]));
+    const replacements = rankMoviesByDirection(
+      movies,
+      flight.cursor,
+      useMovieStore.getState().settings.selectedGenres
+    );
+    let next = 0;
+    for (const entry of cards.current.values()) {
+      const showing = entry.flipTo ?? entry.movie;
+      const current = allowed.get(showing.id);
+      if (current && !entry.leaving) continue;
+      entry.flipDelay = Math.abs(entry.restZ - flight.position.z) * 0.006;
+      entry.leaving = replacements.length === 0;
+      entry.flipTo = entry.leaving ? null : replacements[next++ % replacements.length];
+      entry.flip = 0;
+    }
+  }, [movies, cards]);
 
+  useFrame(({ gl, camera, clock, viewport }, rawDelta) => {
+    const container = containerRef.current;
+    if (!container) return;
+    const dt = Math.min(rawDelta, 1 / 20);
     const state = useMovieStore.getState();
-    const cursor = state.cursorNDC;
-    const s = state.settings;
-    const currentHoveredId = state.hoveredMovieId;
-    const activeTargetId = state.jumpTargetMovieId || state.selectedMovieId;
-    const reduceMotion = s.reduceMotion;
-    const camX = cam.position.x;
-    const camY = cam.position.y;
-    const currentZ = cam.position.z;
+    const { density, cardScale, reduceMotion, selectedGenres } = state.settings;
+    const time = clock.elapsedTime;
+    cardTime.value = reduceMotion ? 0 : time;
+    flushTextureUploads(gl);
 
-    const spreadX = BASE_SPREAD_X * s.density;
-    const spreadY = BASE_SPREAD_Y * s.density;
+    // A portrait screen sees a tall, narrow slice, so the cards fill that shape instead.
+    const narrowness = 1 - clamp(viewport.aspect / 1.2, 0.45, 1);
+    const spreadX = BASE_SPREAD_X * density * (1 - narrowness);
+    const spreadY = BASE_SPREAD_Y * density * (1 + narrowness * 0.6);
+    const camZ = camera.position.z;
+    const activeId = state.jumpTargetMovieId ?? state.selectedMovieId;
 
-    let activeEntry: CardEntry | null = null;
-    if (activeTargetId) {
-      for (const entry of cards.current.values()) {
-        if (entry.movieId === activeTargetId) {
-          activeEntry = entry;
-          break;
-        }
+    // A jump must always have somewhere to go: if no card of that movie is ahead, deal one.
+    if (state.jumpTargetMovieId && !findJumpCard(cards.current, state.jumpTargetMovieId)) {
+      const movie = moviesRef.current.find((m) => m.id === state.jumpTargetMovieId);
+      if (movie) {
+        const n = jumpCount.current++;
+        const instanceId = `jump:${n}`;
+        const entry = createCard(movie, {
+          instanceId,
+          tunnelCenterX: flight.position.x + (seededRandom(n * 13 + 5) - 0.5) * 26,
+          tunnelCenterY: flight.position.y + (seededRandom(n * 17 + 9) - 0.5) * 16,
+          jitterX: 0,
+          jitterY: 0,
+          worldZ: flight.position.z - 78,
+          seed: 9000 + n * 11,
+        });
+        placeCard(entry, spreadX, spreadY);
+        container.add(entry.mesh);
+        cards.current.set(instanceId, entry);
+        flight.jumpInstanceId = instanceId;
+        jumpWait.current = 0;
+      } else if ((jumpWait.current += dt) > JUMP_PATIENCE) {
+        jumpWait.current = 0;
+        state.setJumpTargetMovieId(null);
       }
     }
 
-    const activeX = activeEntry ? activeEntry.group.position.x : 0;
-    const activeY = activeEntry ? activeEntry.group.position.y : 0;
-    const activeZ = activeEntry ? activeEntry.worldZ : 0;
+    const active = activeId ? findActive(cards.current, activeId) : null;
+    let furthestBack = -Infinity;
 
     for (const entry of cards.current.values()) {
-      entry.group.lookAt(cam.position);
-      if (!reduceMotion) {
-        const targetScale = entry.movieId === currentHoveredId ? 1.05 * s.cardScale : s.cardScale;
-        _scaleVec.set(targetScale, targetScale, targetScale);
-        entry.group.scale.lerp(_scaleVec, 0.1);
-      }
-      if (entry.particleMesh) {
-        entry.particleMesh.rotation.z -= 0.001;
-      }
+      const { mesh, uniforms } = entry;
+      if (entry.worldZ > furthestBack) furthestBack = entry.worldZ;
 
-      const jitterX = (seededRandom(entry.seed) - 0.5) * spreadX;
-      const jitterY = (seededRandom(entry.seed + 100) - 0.5) * spreadY;
-      let targetX = entry.tunnelCenterX + jitterX;
-      let targetY = entry.tunnelCenterY + jitterY;
+      let targetX = entry.tunnelCenterX + entry.jitterX * spreadX;
+      let targetY = entry.tunnelCenterY + entry.jitterY * spreadY;
       let targetZ = entry.worldZ;
 
-      if (activeEntry) {
-        if (entry === activeEntry) {
-          targetZ = entry.worldZ + 1.8;
-        } else {
-          const dx = targetX - activeX;
-          const dy = targetY - activeY;
-          const distSq = dx * dx + dy * dy;
-          const dz = Math.abs(entry.worldZ - activeZ);
-
-          if (distSq < 196 && dz < 25) {
-            const dist = Math.sqrt(distSq);
-            const spatialFactor = (1 - dist / 14) * (1 - dz / 25);
-            targetZ = entry.worldZ - 18 * spatialFactor;
-            if (dist > 0.01) {
-              targetX += (dx / dist) * 7.5 * spatialFactor;
-              targetY += (dy / dist) * 7.5 * spatialFactor;
-            }
+      if (active && entry !== active) {
+        // Neighbours part to give the focused card room.
+        const dx = targetX - active.restX;
+        const dy = targetY - active.restY;
+        const distance = Math.hypot(dx, dy);
+        const depth = Math.abs(entry.worldZ - active.worldZ);
+        if (distance < 14 && depth < 25) {
+          const push = (1 - distance / 14) * (1 - depth / 25);
+          targetZ -= 18 * push;
+          if (distance > 0.01) {
+            targetX += (dx / distance) * 7.5 * push;
+            targetY += (dy / distance) * 7.5 * push;
           }
         }
       }
+      entry.restX = damp(entry.restX, targetX, 6, dt);
+      entry.restY = damp(entry.restY, targetY, 6, dt);
+      entry.restZ = damp(entry.restZ, targetZ, 6, dt);
 
-      entry.group.position.x += (targetX - entry.group.position.x) * 0.1;
-      entry.group.position.y += (targetY - entry.group.position.y) * 0.1;
-      entry.group.position.z += (targetZ - entry.group.position.z) * 0.1;
+      // Anything behind the lens or past the fog costs nothing.
+      const ahead = camZ - entry.restZ;
+      mesh.visible = ahead > -2 && ahead < FOG_FAR;
+
+      let turn = 0;
+      if (entry.flipTo || entry.leaving) {
+        entry.flipDelay -= dt;
+        if (entry.flipDelay <= 0) {
+          const before = entry.flip;
+          entry.flip = mesh.visible && !reduceMotion ? entry.flip + dt / 0.7 : 1;
+          if (entry.leaving) {
+            entry.appear = Math.max(0, 1 - entry.flip);
+            if (entry.flip >= 1) {
+              disposeCard(entry);
+              cards.current.delete(entry.instanceId);
+              continue;
+            }
+          } else if (before < 0.5 && entry.flip >= 0.5) {
+            setCardMovie(entry, entry.flipTo!);
+          }
+          const t = clamp(entry.flip, 0, 1);
+          const eased = t * t * (3 - 2 * t);
+          // Edge-on at the halfway point, then in from the other side, so the back never shows.
+          turn = (eased < 0.5 ? eased : eased - 1) * Math.PI;
+          if (entry.flip >= 1) entry.flipTo = null;
+        }
+      }
+
+      if (!entry.leaving) entry.appear = damp(entry.appear, 1, 4, dt);
+      uniforms.uOpacity.value = entry.appear;
+      if (entry.posterReady && uniforms.uReveal.value < 1) {
+        uniforms.uReveal.value = Math.min(1, uniforms.uReveal.value + dt * 2.6);
+      }
+      if (!mesh.visible) continue;
+
+      const hovered = entry.instanceId === flightHover.instanceId;
+      entry.hover = damp(entry.hover, hovered ? 1 : 0, 10, dt);
+      uniforms.uHover.value = entry.hover;
+      entry.tiltX = damp(entry.tiltX, hovered && !reduceMotion ? -flightHover.v * 0.34 : 0, 8, dt);
+      entry.tiltY = damp(entry.tiltY, hovered && !reduceMotion ? flightHover.u * 0.42 : 0, 8, dt);
+
+      const sway = reduceMotion ? 0 : 1 - Math.max(entry.hover, entry === active ? 1 : 0);
+      const phase = entry.seed;
+      mesh.position.set(
+        entry.restX + Math.sin(time * 0.31 + phase) * 0.16 * sway,
+        entry.restY + Math.sin(time * 0.43 + phase * 1.7) * 0.2 * sway,
+        entry.restZ
+      );
+      mesh.lookAt(camera.position);
+      mesh.rotateY(entry.tiltY + Math.sin(time * 0.37 + phase * 2.1) * 0.09 * sway + turn);
+      mesh.rotateX(entry.tiltX + Math.sin(time * 0.29 + phase * 1.3) * 0.05 * sway);
+      mesh.scale.setScalar(
+        cardScale * (1 + entry.hover * 0.06) * (0.82 + 0.18 * Math.min(1, entry.appear))
+      );
     }
 
-    const zChanged = Math.abs(currentZ - lastEvalZ.current) >= EVAL_THRESHOLD;
-    _cursorVec.set(cursor.x, cursor.y);
-    const cursorChanged = lastEvalCursor.current.distanceTo(_cursorVec) >= 0.15;
+    flight.maxZ = Math.min(START_Z, furthestBack === -Infinity ? START_Z : furthestBack + 60);
 
-    if (!zChanged && !cursorChanged) return;
+    const cursor = flight.cursor;
+    const turned =
+      Math.hypot(cursor.x - lastEvalCursor.current.x, cursor.y - lastEvalCursor.current.y) >= 0.15;
+    if (Math.abs(camZ - lastEvalZ.current) < EVAL_THRESHOLD && !turned) return;
+    lastEvalZ.current = camZ;
+    lastEvalCursor.current.x = cursor.x;
+    lastEvalCursor.current.y = cursor.y;
 
-    lastEvalZ.current = currentZ;
-    lastEvalCursor.current.copy(_cursorVec);
-
-    const allMovies = moviesRef.current;
-    if (!allMovies || allMovies.length === 0) return;
-
-    for (const [id, entry] of cards.current.entries()) {
-      if (entry.worldZ > currentZ + CULL_BEHIND) {
+    for (const [id, entry] of cards.current) {
+      if (entry.worldZ > camZ + CULL_BEHIND) {
         disposeCard(entry);
-        containerRef.current.remove(entry.group);
         cards.current.delete(id);
       }
     }
 
-    cam.getWorldDirection(_camDir);
-
-    let furthestZ = currentZ - 5;
-    for (const entry of cards.current.values()) {
-      _dirToCard.set(
-        entry.group.position.x - camX,
-        entry.group.position.y - camY,
-        entry.group.position.z - currentZ
-      );
-      if (_dirToCard.lengthSq() > 0.001) {
-        _dirToCard.normalize();
-        if (_camDir.dot(_dirToCard) > 0.75) {
-          if (entry.worldZ < furthestZ) furthestZ = entry.worldZ;
-        }
+    const allMovies = moviesRef.current;
+    if (allMovies.length > 0) {
+      camera.getWorldDirection(_forward);
+      if (spawnAhead(allMovies, camera.position, selectedGenres)) {
+        // More waves are due; continue on the next frame.
+        lastEvalZ.current = Infinity;
       }
+      trimCards(camera.position);
     }
 
-    const ranked = rankMoviesByDirection(allMovies, cursor, s.selectedGenres);
-    const safeDirZ = _camDir.z === 0 ? -1 : _camDir.z;
-    const cardScale = s.cardScale;
+    const shown = new Set<string>();
+    for (const entry of cards.current.values()) shown.add(entry.movie.id);
+    flight.visibleMovies = allMovies.filter((m) => shown.has(m.id));
 
-    let nextWaveZ = furthestZ - WAVE_DEPTH;
-
-    while (nextWaveZ > currentZ - SPAWN_LOOKAHEAD) {
-      const wave = waveCounter.current++;
-      const waveMemoryThreshold = Math.min(10, Math.floor(ranked.length / CARDS_PER_WAVE) - 1);
-
-      for (let slot = 0; slot < CARDS_PER_WAVE; slot++) {
-        const instanceId = `wave:${wave}:slot:${slot}`;
-        if (cards.current.has(instanceId)) continue;
-
-        let baseMovie = ranked[0];
-        for (let i = 0; i < ranked.length; i++) {
-          const checkIndex = (wave * CARDS_PER_WAVE + slot + i) % ranked.length;
-          const checkMovie = ranked[checkIndex];
-          const lastSpawned = lastSpawnedWave.current.get(checkMovie.id) ?? -999;
-
-          if (wave - lastSpawned > waveMemoryThreshold) {
-            baseMovie = checkMovie;
-            lastSpawnedWave.current.set(checkMovie.id, wave);
-            break;
-          }
-        }
-
-        const seed = wave * 31 + slot * 7;
-        const jitterX = (seededRandom(seed) - 0.5) * spreadX;
-        const jitterY = (seededRandom(seed + 100) - 0.5) * spreadY;
-        const zScatter = (seededRandom(seed + 200) - 0.5) * WAVE_DEPTH * 0.5;
-
-        const worldZ = nextWaveZ + zScatter;
-        const t = (worldZ - currentZ) / safeDirZ;
-        const tunnelCenterX = camX + _camDir.x * t;
-        const tunnelCenterY = camY + _camDir.y * t;
-
-        const worldX = tunnelCenterX + jitterX;
-        const worldY = tunnelCenterY + jitterY;
-
-        const entry = createCard(
-          baseMovie,
-          instanceId,
-          worldX,
-          worldY,
-          worldZ,
-          cardScale,
-          tunnelCenterX,
-          tunnelCenterY,
-          seed
-        );
-        containerRef.current.add(entry.group);
-        cards.current.set(instanceId, entry);
+    /** Builds the next waves of cards along the view direction. True when some are still missing. */
+    function spawnAhead(pool: SpatialMovie[], from: THREE.Vector3, genres: string[]): boolean {
+      let furthest = from.z - 5;
+      for (const entry of cards.current.values()) {
+        if (entry.worldZ >= furthest) continue;
+        _toCard.set(entry.restX - from.x, entry.restY - from.y, entry.worldZ - from.z).normalize();
+        if (_forward.dot(_toCard) > 0.75) furthest = entry.worldZ;
       }
 
-      nextWaveZ -= WAVE_DEPTH;
+      let waveZ = furthest - WAVE_DEPTH;
+      const horizon = from.z - SPAWN_LOOKAHEAD;
+      if (waveZ <= horizon) return false;
+
+      const ranked = rankMoviesByDirection(pool, cursor, genres);
+      const memory = Math.min(10, Math.floor(ranked.length / CARDS_PER_WAVE) - 1);
+      const forwardZ = Math.min(_forward.z, -0.2);
+
+      for (let built = 0; waveZ > horizon; built++, waveZ -= WAVE_DEPTH) {
+        if (built === WAVES_PER_FRAME) return true;
+        const index = wave.current++;
+
+        for (let slot = 0; slot < CARDS_PER_WAVE; slot++) {
+          const movie = pickMovie(ranked, index, slot, memory);
+          const seed = index * 31 + slot * 7;
+          const worldZ = waveZ + (seededRandom(seed + 200) - 0.5) * WAVE_DEPTH * 0.5;
+          const t = (worldZ - from.z) / forwardZ;
+          const entry = createCard(movie, {
+            instanceId: `wave:${index}:${slot}`,
+            tunnelCenterX: from.x + _forward.x * t,
+            tunnelCenterY: from.y + _forward.y * t,
+            jitterX: seededRandom(seed) - 0.5,
+            jitterY: seededRandom(seed + 100) - 0.5,
+            worldZ,
+            seed,
+          });
+          placeCard(entry, spreadX, spreadY);
+          container!.add(entry.mesh);
+          cards.current.set(entry.instanceId, entry);
+        }
+      }
+      return false;
     }
 
-    if (cards.current.size > 200) {
-      const sorted = Array.from(cards.current.entries()).map(([id, entry]) => {
-        _dirToCard.set(
-          entry.group.position.x - camX,
-          entry.group.position.y - camY,
-          entry.group.position.z - currentZ
-        );
-        let dot = -1;
-        if (_dirToCard.lengthSq() > 0.001) {
-          dot = _camDir.dot(_dirToCard.normalize());
+    /** The best-ranked movie that has not been dealt in the last few waves. */
+    function pickMovie(ranked: SpatialMovie[], index: number, slot: number, memory: number) {
+      const recent = lastSpawnedWave.current;
+      for (let i = 0; i < ranked.length; i++) {
+        const candidate = ranked[(index * CARDS_PER_WAVE + slot + i) % ranked.length];
+        if (index - (recent.get(candidate.id) ?? -999) > memory) {
+          recent.set(candidate.id, index);
+          return candidate;
         }
-        return { id, entry, dot };
-      });
-      sorted.sort((a, b) => a.dot - b.dot);
+      }
+      return ranked[slot % ranked.length];
+    }
 
-      const toRemove = sorted.slice(0, cards.current.size - 200);
-      for (const item of toRemove) {
-        disposeCard(item.entry);
-        containerRef.current.remove(item.entry.group);
-        cards.current.delete(item.id);
+    /** Keeps the scene bounded by dropping the cards furthest from the view direction. */
+    function trimCards(from: THREE.Vector3) {
+      const excess = cards.current.size - MAX_CARDS;
+      if (excess <= 0) return;
+      const byAngle = [...cards.current.values()].map((entry) => ({
+        entry,
+        dot: _forward.dot(
+          _toCard.set(entry.restX - from.x, entry.restY - from.y, entry.restZ - from.z).normalize()
+        ),
+      }));
+      byAngle.sort((a, b) => a.dot - b.dot);
+      for (const { entry } of byAngle.slice(0, excess)) {
+        disposeCard(entry);
+        cards.current.delete(entry.instanceId);
       }
     }
-
-    const visibleIds = new Set(Array.from(cards.current.values()).map((c) => c.movieId));
-    const visibleMovies = allMovies.filter((m) => visibleIds.has(m.id));
-    state.setVisibleMovies(visibleMovies);
   });
+}
+
+/** The card under the pointer and where on it the pointer is, -1..1 on both axes. */
+export const flightHover = { instanceId: null as string | null, u: 0, v: 0 };
+
+export function findActive(cards: Map<string, CardEntry>, movieId: string): CardEntry | null {
+  const exact = flight.jumpInstanceId ? cards.get(flight.jumpInstanceId) : undefined;
+  if (exact && exact.movie.id === movieId) return exact;
+  let nearest: CardEntry | null = null;
+  for (const entry of cards.values()) {
+    if (entry.movie.id !== movieId || entry.restZ > flight.position.z) continue;
+    if (!nearest || entry.restZ > nearest.restZ) nearest = entry;
+  }
+  return nearest;
 }

@@ -1,71 +1,51 @@
-import { useMemo } from "react";
-import { SpatialMovie } from "../types";
+import { useEffect, useMemo, useRef } from "react";
+import { Star } from "lucide-react";
+import { flight, onSteer } from "../flight";
 import { useMovieStore } from "../store";
+import type { SpatialMovie } from "../types";
+import { topGenres } from "../utils/filterUtils";
 
-interface HoverTooltipProps {
-  movies: SpatialMovie[];
+export function HoverTooltip({ movies }: { movies: SpatialMovie[] }) {
+  const hoveredMovieId = useMovieStore((s) => (s.selectedMovieId ? null : s.hoveredMovieId));
+  const movie = useMemo(
+    () => movies.find((candidate) => candidate.id === hoveredMovieId),
+    [movies, hoveredMovieId]
+  );
+  return movie ? <Tooltip movie={movie} /> : null;
 }
 
-export function HoverTooltip({ movies }: HoverTooltipProps) {
-  const { hoveredMovieId, hoveredMovieClientPos, selectedMovieId, isMobile, bookmarkedMovieIds } =
-    useMovieStore();
+function Tooltip({ movie }: { movie: SpatialMovie }) {
+  const ref = useRef<HTMLDivElement>(null);
 
-  const movie = useMemo(
-    () => (hoveredMovieId ? movies.find((m) => m.id === hoveredMovieId) : null),
-    [hoveredMovieId, movies]
-  );
-
-  if (!movie || !hoveredMovieClientPos || selectedMovieId || isMobile) return null;
-
-  const { x, y } = hoveredMovieClientPos;
-  const isBookmarked = bookmarkedMovieIds.includes(movie.id);
+  // Follows the pointer by writing the transform directly; React only renders when the movie changes.
+  useEffect(() => {
+    const element = ref.current!;
+    const place = () => {
+      const { x, y } = flight.pointer;
+      const flip = x + 36 + element.offsetWidth > window.innerWidth;
+      const left = flip ? x - 30 - element.offsetWidth : x + 30;
+      element.style.transform = `translate3d(${left}px, ${y - 20}px, 0)`;
+    };
+    place();
+    return onSteer(place);
+  }, [movie]);
 
   return (
-    <div
-      style={{
-        position: "fixed",
-        left: x + 16,
-        top: y - 12,
-        zIndex: 55,
-        pointerEvents: "none",
-        background: "rgba(0,0,0,0.85)",
-        border: "1px solid rgba(255,255,255,0.1)",
-        borderRadius: "3px",
-        backdropFilter: "blur(8px)",
-        padding: "0.35rem 0.6rem",
-        maxWidth: "12rem",
-      }}
-    >
-      <div
-        style={{
-          fontFamily: "monospace",
-          fontSize: "0.65rem",
-          color: "rgba(255,255,255,0.8)",
-          whiteSpace: "nowrap",
-          overflow: "hidden",
-          textOverflow: "ellipsis",
-          display: "flex",
-          alignItems: "center",
-          gap: "0.35rem",
-        }}
-      >
-        {movie.title}
-        {isBookmarked && <span style={{ color: "#d7a050", fontSize: "0.5rem" }}>★</span>}
-      </div>
-      {movie.favorite && (
-        <div
-          style={{
-            fontFamily: "monospace",
-            fontSize: "0.55rem",
-            color: "#d7a050",
-            marginTop: "0.1rem",
-            textTransform: "uppercase",
-            letterSpacing: "0.05em",
-          }}
-        >
-          Favorite
+    <div ref={ref} style={{ position: "fixed", top: 0, left: 0, zIndex: 55, pointerEvents: "none" }}>
+      <div key={movie.id} className="tooltip">
+        <div style={{ display: "flex", alignItems: "center", gap: "0.4rem" }}>
+          <span className="truncate-line">{movie.title}</span>
+          {movie.favorite && (
+            <Star size={11} fill="var(--gold)" color="var(--gold)" style={{ flexShrink: 0 }} />
+          )}
         </div>
-      )}
+        <div
+          className="truncate-line"
+          style={{ marginTop: "0.15rem", color: "var(--ink-3)", textTransform: "capitalize" }}
+        >
+          {topGenres(movie, 3).join(", ")}
+        </div>
+      </div>
     </div>
   );
 }

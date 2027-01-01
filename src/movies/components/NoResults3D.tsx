@@ -1,114 +1,104 @@
-import { useRef, useState, useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useFrame } from "@react-three/fiber";
 import * as THREE from "three";
+import { damp, flight } from "../flight";
 import { useMovieStore } from "../store";
 import { getActiveFiltersText } from "../utils/filterUtils";
 
+function drawTexture(
+  width: number,
+  height: number,
+  draw: (ctx: CanvasRenderingContext2D) => void
+): THREE.Texture {
+  const canvas = Object.assign(document.createElement("canvas"), { width, height });
+  const ctx = canvas.getContext("2d")!;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  draw(ctx);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = 4;
+  return texture;
+}
+
 export function NoResults3D({ z }: { z: number }) {
-  const { settings, updateSettings, cameraTarget } = useMovieStore();
+  const settings = useMovieStore((s) => s.settings);
+  const clearFilters = useMovieStore((s) => s.clearFilters);
   const [hovered, setHovered] = useState(false);
   const groupRef = useRef<THREE.Group>(null);
+  const appear = useRef(0);
+  const panelMaterial = useRef<THREE.MeshBasicMaterial>(null);
+  const buttonMaterial = useRef<THREE.MeshBasicMaterial>(null);
 
   const panelTexture = useMemo(() => {
-    const canvas = document.createElement("canvas");
-    canvas.width = 1024;
-    canvas.height = 512;
-    const ctx = canvas.getContext("2d")!;
-
-    ctx.fillStyle = "rgba(10, 10, 10, 0.9)";
-    ctx.fillRect(0, 0, 1024, 512);
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.2)";
-    ctx.lineWidth = 4;
-    ctx.strokeRect(2, 2, 1020, 508);
-
-    ctx.fillStyle = "rgba(255, 255, 255, 0.9)";
-    ctx.font = "bold 48px monospace";
-    ctx.textAlign = "center";
-    ctx.fillText("EMPTY VOID", 512, 100);
-
-    ctx.fillStyle = "rgba(255, 255, 255, 0.5)";
-    ctx.font = "32px monospace";
-    ctx.fillText("No movies match the currently applied filters.", 512, 160);
-
-    ctx.fillStyle = "rgba(255, 255, 255, 0.3)";
-    ctx.font = "24px monospace";
-    ctx.fillText("ACTIVE FILTERS:", 512, 240);
-
-    const filters = getActiveFiltersText(settings);
-    ctx.fillStyle = "#d7a050";
-    ctx.font = "28px monospace";
-    filters.forEach((f, i) => {
-      ctx.fillText(`• ${f}`, 512, 290 + i * 40);
+    const filters = getActiveFiltersText(settings).join(" + ").toLowerCase() || "the filters";
+    return drawTexture(2048, 1024, (ctx) => {
+      ctx.fillStyle = "#ebe8e1";
+      ctx.font = "116px Georgia, serif";
+      ctx.fillText("Empty void", 1024, 600);
+      ctx.fillStyle = "#9a958b";
+      ctx.font = "54px monospace";
+      ctx.fillText(`No movie matches ${filters}.`, 1024, 760, 1960);
     });
-
-    const tex = new THREE.CanvasTexture(canvas);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    return tex;
   }, [settings]);
 
-  const buttonTexture = useMemo(() => {
-    const canvas = document.createElement("canvas");
-    canvas.width = 512;
-    canvas.height = 128;
-    const ctx = canvas.getContext("2d")!;
+  const buttonTexture = useMemo(
+    () =>
+      drawTexture(1024, 256, (ctx) => {
+        ctx.beginPath();
+        ctx.roundRect(4, 4, 1016, 248, 48);
+        ctx.fillStyle = hovered ? "rgba(215, 160, 80, 0.28)" : "rgba(215, 160, 80, 0.12)";
+        ctx.fill();
+        ctx.strokeStyle = hovered ? "#d7a050" : "rgba(215, 160, 80, 0.5)";
+        ctx.lineWidth = 5;
+        ctx.stroke();
+        ctx.fillStyle = "#f0c27e";
+        ctx.font = "76px monospace";
+        ctx.fillText("Clear filters", 512, 132);
+      }),
+    [hovered]
+  );
 
-    ctx.fillStyle = hovered ? "rgba(215, 160, 80, 0.25)" : "rgba(215, 160, 80, 0.15)";
-    ctx.fillRect(0, 0, 512, 128);
-    ctx.strokeStyle = "rgba(215, 160, 80, 0.4)";
-    ctx.lineWidth = 4;
-    ctx.strokeRect(2, 2, 508, 124);
+  useEffect(() => () => panelTexture.dispose(), [panelTexture]);
+  useEffect(() => () => buttonTexture.dispose(), [buttonTexture]);
 
-    ctx.fillStyle = "#d7a050";
-    ctx.font = "bold 36px monospace";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText("RESET FILTERS", 256, 64);
+  useFrame(({ camera }, delta) => {
+    const group = groupRef.current;
+    if (!group) return;
+    const dt = Math.min(delta, 1 / 20);
+    group.position.x = damp(group.position.x, flight.target.x, 5, dt);
+    group.position.y = damp(group.position.y, flight.target.y, 5, dt);
+    group.lookAt(camera.position);
 
-    const tex = new THREE.CanvasTexture(canvas);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    return tex;
-  }, [hovered]);
-
-  const handleReset = () => {
-    updateSettings({
-      favoritesOnly: false,
-      selectedGenres: [],
-    });
-  };
-
-  useFrame((state) => {
-    if (groupRef.current) {
-      groupRef.current.position.x += (cameraTarget.x - groupRef.current.position.x) * 0.1;
-      groupRef.current.position.y += (cameraTarget.y - groupRef.current.position.y) * 0.1;
-      groupRef.current.lookAt(state.camera.position);
-    }
+    appear.current = damp(appear.current, 1, 3.5, dt);
+    group.scale.setScalar(0.9 + 0.1 * appear.current);
+    if (panelMaterial.current) panelMaterial.current.opacity = appear.current;
+    if (buttonMaterial.current) buttonMaterial.current.opacity = appear.current;
   });
 
   return (
-    <group ref={groupRef} position={[cameraTarget.x, cameraTarget.y, z]}>
+    <group ref={groupRef} position={[flight.target.x, flight.target.y, z]}>
       <mesh position={[0, 1.5, 0]}>
         <planeGeometry args={[12, 6]} />
-        <meshBasicMaterial map={panelTexture} transparent />
+        <meshBasicMaterial ref={panelMaterial} map={panelTexture} transparent opacity={0} />
       </mesh>
       <mesh
         position={[0, -2.5, 0]}
         onPointerOver={(e) => {
           e.stopPropagation();
           setHovered(true);
-          document.body.style.cursor = "pointer";
         }}
         onPointerOut={(e) => {
           e.stopPropagation();
           setHovered(false);
-          document.body.style.cursor = "none";
         }}
         onClick={(e) => {
           e.stopPropagation();
-          handleReset();
+          clearFilters();
         }}
       >
         <planeGeometry args={[6, 1.5]} />
-        <meshBasicMaterial map={buttonTexture} transparent />
+        <meshBasicMaterial ref={buttonMaterial} map={buttonTexture} transparent opacity={0} />
       </mesh>
     </group>
   );

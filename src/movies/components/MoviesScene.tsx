@@ -1,92 +1,61 @@
-import { useRef, useEffect, useState } from "react";
-import { useThree, useFrame } from "@react-three/fiber";
+import { useEffect, useRef, useState } from "react";
+import { useThree } from "@react-three/fiber";
 import * as THREE from "three";
-import { SpatialMovie } from "../types";
-import { useMovieStore } from "../store";
-import { CardEntry } from "../types";
+import { flight } from "../flight";
+import type { CardEntry, SpatialMovie } from "../types";
+import { Atmosphere } from "./Atmosphere";
 import { NoResults3D } from "./NoResults3D";
-import { disposeCard } from "../utils/cardBuilder";
+import { useAdaptiveResolution } from "../hooks/useAdaptiveResolution";
 import { useSceneInteractions } from "../hooks/useSceneInteractions";
 import { useCameraMotion } from "../hooks/useCameraMotion";
 import { useInfiniteSpawner } from "../hooks/useInfiniteSpawner";
+import { INSPECT_DISTANCE } from "../constants";
 
 interface MoviesSceneProps {
   movies: SpatialMovie[];
-  fadeIn?: boolean;
 }
 
-export function MoviesScene({ movies, fadeIn }: MoviesSceneProps) {
-  const { setEndOfUniverseZ } = useMovieStore();
-  const { scene, camera } = useThree();
-
+export function MoviesScene({ movies }: MoviesSceneProps) {
+  const scene = useThree((s) => s.scene);
   const containerRef = useRef<THREE.Group | null>(null);
   const cards = useRef<Map<string, CardEntry>>(new Map());
-  const entryAnimDone = useRef(false);
   const [signZ, setSignZ] = useState<number | null>(null);
-
-  const moviesRef = useRef(movies);
-
-  useEffect(() => {
-    moviesRef.current = movies;
-  }, [movies]);
+  const isEmpty = movies.length === 0;
 
   useEffect(() => {
     const container = new THREE.Group();
     containerRef.current = container;
     scene.add(container);
     return () => {
-      cards.current.forEach((entry) => disposeCard(entry));
-      cards.current.clear();
       scene.remove(container);
+      containerRef.current = null;
     };
   }, [scene]);
 
+  // With nothing left to show, the sign appears right where you are looking.
   useEffect(() => {
-    if (movies.length === 0) {
-      let minZ = camera.position.z;
-      cards.current.forEach((c) => {
-        if (c.worldZ < minZ) minZ = c.worldZ;
-      });
-      const targetZ = minZ - 30;
-      setSignZ(targetZ);
-      setEndOfUniverseZ(targetZ + 15);
-    } else {
+    if (!isEmpty) {
       setSignZ(null);
-      setEndOfUniverseZ(null);
+      flight.minZ = -Infinity;
+      return;
     }
-  }, [movies, camera, setEndOfUniverseZ]);
+    const z = flight.position.z - INSPECT_DISTANCE - 4;
+    setSignZ(z);
+    flight.thrust = 0;
+    flight.minZ = z + 10;
+    return () => {
+      flight.minZ = -Infinity;
+    };
+  }, [isEmpty]);
 
-  useFrame(() => {
-    if (!cards.current) return;
-
-    let maxZ = -Infinity;
-    cards.current.forEach((c) => {
-      if (c.worldZ > maxZ) maxZ = c.worldZ;
-    });
-
-    const store = useMovieStore.getState();
-
-    if (maxZ === -Infinity) {
-      if (store.voidLimitZ !== 15) {
-        store.setVoidLimitZ(15);
-      }
-    } else {
-      const targetLimit = maxZ + 60;
-      if (Math.abs(store.voidLimitZ - targetLimit) > 0.5) {
-        store.setVoidLimitZ(targetLimit);
-      }
-    }
-  });
-
-  useSceneInteractions(cards, containerRef);
-  useCameraMotion(cards, entryAnimDone, fadeIn);
-  useInfiniteSpawner(moviesRef, cards, containerRef);
+  useAdaptiveResolution(1.75);
+  useCameraMotion(cards);
+  useInfiniteSpawner(movies, cards, containerRef);
+  useSceneInteractions(cards);
 
   return (
     <>
-      <fog attach="fog" args={["#050505", 15, 100]} />
-      <ambientLight intensity={1.5} />
-      <directionalLight position={[0, 0, 10]} intensity={1} />
+      <Atmosphere />
       {signZ !== null && <NoResults3D z={signZ} />}
     </>
   );

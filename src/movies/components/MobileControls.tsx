@@ -1,228 +1,129 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { Navigation, Shuffle } from "lucide-react";
+import { clamp, damp, flight, holdPosition, setSteer } from "../flight";
 import { useMovieStore } from "../store";
-import {
-  ChevronUp,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  Target,
-  Navigation,
-  Shuffle,
-} from "lucide-react";
 
-interface MobileControlsProps {
-  onBoostStart: () => void;
-  onBoostEnd: () => void;
-  onRandomJump: () => void;
+const KNOB_RANGE = 38;
+
+function takeControl() {
+  const state = useMovieStore.getState();
+  if (state.jumpTargetMovieId) {
+    state.setJumpTargetMovieId(null);
+    holdPosition();
+  }
+  if (!state.hasSeenTutorial) state.setHasSeenTutorial(true);
 }
 
-const STEER_SPEED = 0.05;
+/** An analogue stick: steers in proportion to how far it is pushed and springs back on release. */
+function Joystick() {
+  const knobRef = useRef<HTMLDivElement>(null);
+  const baseRef = useRef<HTMLDivElement>(null);
+  const isHeld = useRef(false);
+  const frame = useRef(0);
 
-const btnStyle = (active?: boolean): React.CSSProperties => ({
-  width: "3rem",
-  height: "3rem",
-  borderRadius: "4px",
-  background: active ? "rgba(255,255,255,0.15)" : "rgba(0,0,0,0.6)",
-  border: "1px solid rgba(255,255,255,0.12)",
-  backdropFilter: "blur(8px)",
-  display: "flex",
-  alignItems: "center",
-  justifyContent: "center",
-  color: "rgba(255,255,255,0.6)",
-  cursor: "pointer",
-  userSelect: "none",
-  WebkitUserSelect: "none",
-  KhtmlUserSelect: "none",
-  MozUserSelect: "none",
-  msUserSelect: "none",
-  WebkitTouchCallout: "none",
-  touchAction: "none",
-  transition: "background 0.1s",
-  outline: "none",
-  WebkitTapHighlightColor: "transparent",
-});
-
-export function MobileControls({ onBoostStart, onBoostEnd, onRandomJump }: MobileControlsProps) {
-  const { setCursorNDC } = useMovieStore();
-  const pressedRef = useRef({ up: false, down: false, left: false, right: false });
-  const rafRef = useRef<number>(0);
-
-  const unlock = () => {
-    const state = useMovieStore.getState();
-    if (state.jumpTargetMovieId) state.setJumpTargetMovieId(null);
-    if (state.selectedMovieId) state.setSelectedMovieId(null);
+  const place = (x: number, y: number) => {
+    setSteer(x, y);
+    flight.strafe.x = x * 0.7;
+    flight.strafe.y = y * 0.7;
+    knobRef.current!.style.transform = `translate3d(${x * KNOB_RANGE}px, ${-y * KNOB_RANGE}px, 0)`;
   };
 
-  useEffect(() => {
-    const loop = () => {
-      const p = pressedRef.current;
-      if (p.up || p.down || p.left || p.right) {
-        const state = useMovieStore.getState();
-        let nx = state.cursorNDC.x;
-        let ny = state.cursorNDC.y;
+  const track = (e: ReactPointerEvent) => {
+    const bounds = baseRef.current!.getBoundingClientRect();
+    const x = (e.clientX - bounds.left - bounds.width / 2) / KNOB_RANGE;
+    const y = (e.clientY - bounds.top - bounds.height / 2) / KNOB_RANGE;
+    const reach = Math.max(1, Math.hypot(x, y));
+    place(x / reach, -y / reach);
+  };
 
-        if (p.up) ny = Math.min(1, ny + STEER_SPEED);
-        if (p.down) ny = Math.max(-1, ny - STEER_SPEED);
-        if (p.left) nx = Math.max(-1, nx - STEER_SPEED);
-        if (p.right) nx = Math.min(1, nx + STEER_SPEED);
-
-        setCursorNDC(nx, ny);
+  const release = () => {
+    if (!isHeld.current) return;
+    isHeld.current = false;
+    let last = performance.now();
+    const settle = (now: number) => {
+      const dt = clamp((now - last) / 1000, 0, 0.05);
+      last = now;
+      const x = damp(flight.cursor.x, 0, 14, dt);
+      const y = damp(flight.cursor.y, 0, 14, dt);
+      if (Math.hypot(x, y) < 0.01) place(0, 0);
+      else {
+        place(x, y);
+        frame.current = requestAnimationFrame(settle);
       }
-      rafRef.current = requestAnimationFrame(loop);
     };
-    rafRef.current = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(rafRef.current);
-  }, [setCursorNDC]);
-
-  const press = (dir: keyof typeof pressedRef.current) => {
-    unlock();
-    pressedRef.current[dir] = true;
+    frame.current = requestAnimationFrame(settle);
   };
 
-  const release = (dir: keyof typeof pressedRef.current) => {
-    pressedRef.current[dir] = false;
-  };
-
-  const center = () => {
-    unlock();
-    setCursorNDC(0, 0);
-  };
-
-  const makeDir = (dir: keyof typeof pressedRef.current, icon: React.ReactNode) => (
-    <button
-      style={btnStyle()}
-      onContextMenu={(e) => e.preventDefault()}
-      onPointerDown={(e) => {
-        e.preventDefault();
-        press(dir);
-      }}
-      onPointerUp={(e) => {
-        e.preventDefault();
-        release(dir);
-      }}
-      onPointerLeave={(e) => {
-        e.preventDefault();
-        release(dir);
-      }}
-      onPointerCancel={(e) => {
-        e.preventDefault();
-        release(dir);
-      }}
-    >
-      {icon}
-    </button>
+  useEffect(
+    () => () => {
+      cancelAnimationFrame(frame.current);
+      flight.strafe.x = flight.strafe.y = 0;
+    },
+    []
   );
 
   return (
     <div
-      style={{
-        position: "fixed",
-        bottom: "1.5rem",
-        left: 0,
-        right: 0,
-        zIndex: 35,
-        display: "flex",
-        justifyContent: "space-between",
-        alignItems: "flex-end",
-        padding: "0 1.5rem",
-        pointerEvents: "none",
-        WebkitTouchCallout: "none",
-        userSelect: "none",
+      ref={baseRef}
+      className="joystick"
+      role="application"
+      aria-label="Steering stick"
+      onContextMenu={(e) => e.preventDefault()}
+      onPointerDown={(e) => {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        cancelAnimationFrame(frame.current);
+        isHeld.current = true;
+        takeControl();
+        track(e);
       }}
+      onPointerMove={(e) => isHeld.current && track(e)}
+      onPointerUp={release}
+      onPointerCancel={release}
     >
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "repeat(3, 3rem)",
-          gridTemplateRows: "repeat(3, 3rem)",
-          gap: "0.3rem",
-          pointerEvents: "auto",
-        }}
-      >
-        <div />
-        {makeDir("up", <ChevronUp size={16} />)}
-        <div />
+      <div ref={knobRef} className="joystick-knob" />
+    </div>
+  );
+}
 
-        {makeDir("left", <ChevronLeft size={16} />)}
+export function MobileControls({ onRandomJump }: { onRandomJump: () => void }) {
+  const [isFlying, setIsFlying] = useState(false);
+
+  const fly = (on: boolean) => {
+    flight.throttle = on ? 1 : 0;
+    setIsFlying(on);
+  };
+
+  useEffect(
+    () => () => {
+      flight.throttle = 0;
+    },
+    []
+  );
+
+  return (
+    <div className="touch-controls">
+      <Joystick />
+      <div style={{ display: "grid", gap: "0.75rem", justifyItems: "center" }}>
         <button
-          style={btnStyle()}
+          type="button"
+          className="fly-btn"
+          data-active={isFlying || undefined}
           onContextMenu={(e) => e.preventDefault()}
           onPointerDown={(e) => {
-            e.preventDefault();
-            center();
+            e.currentTarget.setPointerCapture(e.pointerId);
+            takeControl();
+            navigator.vibrate?.(8);
+            fly(true);
           }}
+          onPointerUp={() => fly(false)}
+          onPointerCancel={() => fly(false)}
         >
-          <Target size={16} />
+          <Navigation size={22} style={{ transform: "rotate(-45deg)" }} />
+          Fly
         </button>
-        {makeDir("right", <ChevronRight size={16} />)}
-
-        <div />
-        {makeDir("down", <ChevronDown size={16} />)}
-        <div />
-      </div>
-
-      <div style={{ display: "flex", flexDirection: "column", gap: "1rem", alignItems: "center" }}>
-        <button
-          style={{
-            ...btnStyle(),
-            width: "5rem",
-            height: "5rem",
-            borderRadius: "50%",
-            border: "1.5px solid rgba(215,160,80,0.4)",
-            color: "#d7a050",
-            pointerEvents: "auto",
-            flexDirection: "column",
-            gap: "0.2rem",
-            fontSize: "0.5rem",
-            fontFamily: "monospace",
-            letterSpacing: "0.1em",
-          }}
-          onContextMenu={(e) => e.preventDefault()}
-          onPointerDown={(e) => {
-            e.preventDefault();
-            unlock();
-            onBoostStart();
-          }}
-          onPointerUp={(e) => {
-            e.preventDefault();
-            onBoostEnd();
-          }}
-          onPointerLeave={(e) => {
-            e.preventDefault();
-            onBoostEnd();
-          }}
-          onPointerCancel={(e) => {
-            e.preventDefault();
-            onBoostEnd();
-          }}
-        >
-          <Navigation size={22} style={{ transform: "rotate(-45deg)", marginBottom: "2px" }} />
-          <span>FLY</span>
-        </button>
-
-        <button
-          style={{
-            ...btnStyle(),
-            width: "5rem",
-            height: "3rem",
-            border: "1.5px solid rgba(255,255,255,0.2)",
-            color: "rgba(255,255,255,0.8)",
-            pointerEvents: "auto",
-            flexDirection: "row",
-            gap: "0.2rem",
-            fontSize: "0.45rem",
-            fontFamily: "monospace",
-            letterSpacing: "0.05em",
-          }}
-          onContextMenu={(e) => e.preventDefault()}
-          onPointerDown={(e) => {
-            e.preventDefault();
-            unlock();
-            onRandomJump();
-          }}
-        >
+        <button type="button" className="jump-btn" onClick={onRandomJump}>
           <Shuffle size={14} />
-          <span>JUMP</span>
+          Jump
         </button>
       </div>
     </div>
